@@ -105,18 +105,22 @@ fail() {
 }
 
 # ── 1. MX Record Check ────────────────────────────────────────────────────────
-echo "${BLUE}[1/5] Auditing Inbound MX Records...${NC}"
+echo "${BLUE}[1/6] Auditing Inbound MX Records...${NC}"
 MX_JSON=$(doh_query "$DOMAIN" "MX")
 MX_ANSWERS=$(echo "$MX_JSON" | jq -r '.Answer[]? | select(.type == 15) | .data' 2>/dev/null || true)
 
 if [ -n "$MX_ANSWERS" ]; then
     MATCHED=0
-    for entry in $MX_ANSWERS; do
-        target=$(echo "$entry" | awk '{print $2}' | sed 's/\.$//')
-        if [ "$target" = "$MAIL_HOSTNAME" ]; then
+    while read -r prio target; do
+        [ -z "$target" ] && continue
+        clean_target=$(echo "$target" | sed 's/\.$//')
+        if [ "$clean_target" = "$MAIL_HOSTNAME" ]; then
             MATCHED=1
+            break
         fi
-    done
+    done <<EOF
+$MX_ANSWERS
+EOF
 
     if [ "$MATCHED" -eq 1 ]; then
         pass "MX points to mail hostname (${MAIL_HOSTNAME})" "$MX_ANSWERS"
@@ -130,7 +134,7 @@ fi
 echo ""
 
 # ── 2. SPF Record Check ───────────────────────────────────────────────────────
-echo "${BLUE}[2/5] Auditing SPF Authorization...${NC}"
+echo "${BLUE}[2/6] Auditing SPF Authorization...${NC}"
 TXT_JSON=$(doh_query "$DOMAIN" "TXT")
 SPF_RECORDS=$(echo "$TXT_JSON" | jq -r '.Answer[]? | select(.type == 16) | .data' 2>/dev/null | tr -d '"' | grep -i '^v=spf1' || true)
 
@@ -155,8 +159,21 @@ fi
 
 echo ""
 
-# ── 3. DKIM Key Alignment ─────────────────────────────────────────────────────
-echo "${BLUE}[3/5] Auditing DKIM Public Key...${NC}"
+# ── 3. HELO Hostname SPF Check ────────────────────────────────────────────────
+echo "${BLUE}[3/6] Auditing HELO Hostname SPF (${MAIL_HOSTNAME})...${NC}"
+HELO_TXT_JSON=$(doh_query "$MAIL_HOSTNAME" "TXT")
+HELO_SPF=$(echo "$HELO_TXT_JSON" | jq -r '.Answer[]? | select(.type == 16) | .data' 2>/dev/null | tr -d '"' | grep -i '^v=spf1' || true)
+
+if [ -n "$HELO_SPF" ]; then
+    pass "HELO Hostname SPF configured on ${MAIL_HOSTNAME}" "$HELO_SPF"
+else
+    warn "Missing SPF record on HELO hostname (${MAIL_HOSTNAME})" "Receiving MTAs (Gmail/Yahoo) check HELO SPF. Add DNS TXT Record: ${MAIL_HOSTNAME}. IN TXT \"v=spf1 a -all\""
+fi
+
+echo ""
+
+# ── 4. DKIM Key Alignment ─────────────────────────────────────────────────────
+echo "${BLUE}[4/6] Auditing DKIM Public Key...${NC}"
 DKIM_FQDN="${SELECTOR}._domainkey.${DOMAIN}"
 DKIM_JSON=$(doh_query "$DKIM_FQDN" "TXT")
 DKIM_RECORD=$(echo "$DKIM_JSON" | jq -r '.Answer[]? | select(.type == 16) | .data' 2>/dev/null | tr -d '"' | tr -d ' ' || true)
@@ -181,8 +198,8 @@ fi
 
 echo ""
 
-# ── 4. DMARC Policy Enforcement ───────────────────────────────────────────────
-echo "${BLUE}[4/5] Auditing DMARC Policy...${NC}"
+# ── 5. DMARC Policy Enforcement ───────────────────────────────────────────────
+echo "${BLUE}[5/6] Auditing DMARC Policy...${NC}"
 DMARC_FQDN="_dmarc.${DOMAIN}"
 DMARC_JSON=$(doh_query "$DMARC_FQDN" "TXT")
 DMARC_RECORD=$(echo "$DMARC_JSON" | jq -r '.Answer[]? | select(.type == 16) | .data' 2>/dev/null | tr -d '"' || true)
@@ -194,7 +211,7 @@ if [ -n "$DMARC_RECORD" ] && echo "$DMARC_RECORD" | grep -qi 'v=DMARC1'; then
         *"p=quarantine"*)
             pass "DMARC policy set to quarantine (p=quarantine)" "$DMARC_RECORD" ;;
         *"p=none"*)
-            warn "DMARC policy set to monitoring only (p=none)" "Upgrade to p=quarantine or p=reject once SPF/DKIM are verified in production." ;;
+            warn "DMARC policy set to monitoring only (p=none)" "Safe for recovery/warmup. Upgrade to p=quarantine or p=reject once inbox deliverability stabilizes." ;;
         *)
             warn "DMARC policy parameter unrecognized" "$DMARC_RECORD" ;;
     esac
@@ -204,8 +221,8 @@ fi
 
 echo ""
 
-# ── 5. PTR / FCrDNS Check ─────────────────────────────────────────────────────
-echo "${BLUE}[5/5] Auditing Reverse DNS (FCrDNS)...${NC}"
+# ── 6. PTR / FCrDNS Check ─────────────────────────────────────────────────────
+echo "${BLUE}[6/6] Auditing Reverse DNS (FCrDNS)...${NC}"
 if [ -z "$VPS_IP" ]; then
     # Try resolving A record of MAIL_HOSTNAME
     HOST_JSON=$(doh_query "$MAIL_HOSTNAME" "A")

@@ -33,6 +33,7 @@ export RELAY_PORT_HTTP="${RELAY_PORT_HTTP:-8080}"
 export SMTP_USER="${SMTP_USER:-relay_user}"
 export DKIM_SELECTOR="${DKIM_SELECTOR:-relay}"
 export MAX_MESSAGE_SIZE="${MAX_MESSAGE_SIZE:-26214400}"
+export SMTP_TLS_LOGLEVEL="${SMTP_TLS_LOGLEVEL:-1}"
 
 # ── 2. Resolve Credentials & Secrets ──────────────────────────────────────────
 if [[ -z "${SMTP_PASS:-}" ]]; then
@@ -210,7 +211,7 @@ chmod 640 /etc/drop-relay/inbound.env
 
 # ── 7. Postfix Configuration Hydration ────────────────────────────────────────
 echo "[INFO] Hydrating Postfix configuration templates..."
-envsubst '${RELAY_HOSTNAME} ${RELAY_DOMAIN} ${TLS_CERT_PATH} ${TLS_KEY_PATH} ${MAX_MESSAGE_SIZE}' \
+envsubst '${RELAY_HOSTNAME} ${RELAY_DOMAIN} ${TLS_CERT_PATH} ${TLS_KEY_PATH} ${MAX_MESSAGE_SIZE} ${SMTP_TLS_LOGLEVEL}' \
     < /etc/postfix/main.cf.tpl > /etc/postfix/main.cf
 cp /etc/postfix/master.cf.tpl /etc/postfix/master.cf
 

@@ -62,6 +62,7 @@ smtp_tls_mandatory_ciphers = high
 smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt
 smtp_tls_session_cache_database = lmdb:$data_directory/smtp_scache
 smtp_tls_note_starttls_offer = yes
+smtp_tls_loglevel = ${SMTP_TLS_LOGLEVEL}
 
 # ── OpenDKIM Milter Integration ───────────────────────────────────────────────
 milter_default_action = accept
