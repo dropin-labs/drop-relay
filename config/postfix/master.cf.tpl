@@ -23,7 +23,9 @@ submission inet n       -       n       -       -       smtpd
   -o smtpd_sasl_security_options=noanonymous
   -o smtpd_client_restrictions=permit_sasl_authenticated,reject
   -o smtpd_relay_restrictions=permit_sasl_authenticated,reject
-  -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject_unauth_destination
+  -o smtpd_recipient_restrictions=reject_non_fqdn_recipient,permit_sasl_authenticated,reject
+  -o smtpd_client_connection_rate_limit=${SUBMISSION_CONN_RATE_LIMIT}
+  -o smtpd_client_message_rate_limit=${SUBMISSION_MSG_RATE_LIMIT}
   -o milter_macro_daemon_name=ORIGINATING
 
 # Inbound Webhook Pipe Transport

@@ -72,6 +72,9 @@ COPY scripts/mail-ingest.sh /usr/local/bin/mail-ingest.sh
 
 RUN chmod +x /usr/local/bin/mail-entrypoint.sh /usr/local/bin/mail-ingest.sh /usr/local/bin/relay
 
+# Align container runtime default with documented crash-durable disk spool
+ENV BUFFER_TYPE=disk
+
 # Port 25 (Inbound MX), Port 587 (SMTP Submission), Port 8080 (Ingestion HTTP API)
 EXPOSE 25 587 8080
 

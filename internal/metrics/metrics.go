@@ -36,6 +36,16 @@ var (
 		[]string{"reason"},
 	)
 
+	// DeadLetteredTotal tracks messages moved to dead-letter storage or permanently dropped.
+	DeadLetteredTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "relay",
+			Name:      "messages_dead_lettered_total",
+			Help:      "Total count of messages moved to dead-letter storage or dropped after permanent/exhausted failures.",
+		},
+		[]string{"reason"},
+	)
+
 	// QueueDepth tracks current buffer depth.
 	QueueDepth = promauto.NewGauge(
 		prometheus.GaugeOpts{

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -14,10 +15,11 @@ import (
 // Config encapsulates all runtime configuration for drop-relay.
 type Config struct {
 	// Identity & Network
-	Domain   string `yaml:"domain"`
-	Hostname string `yaml:"hostname"`
-	PortHTTP int    `yaml:"port_http"`
-	APIKey   string `yaml:"api_key"`
+	Domain              string `yaml:"domain"`
+	Hostname            string `yaml:"hostname"`
+	PortHTTP            int    `yaml:"port_http"`
+	APIKey              string `yaml:"api_key"`
+	AllowInsecureNoAuth bool   `yaml:"allow_insecure_no_auth"`
 
 	// Submission Authentication (Port 587)
 	SMTPUser string `yaml:"smtp_user"`
@@ -44,10 +46,13 @@ type Config struct {
 	TLSKeyPath  string `yaml:"tls_key_path"`
 
 	// Message Policy & Buffer
-	MaxMessageSize int64  `yaml:"max_message_size"`
-	BufferType     string `yaml:"buffer_type"` // "memory", "disk", or "redis"
-	BufferCapacity int    `yaml:"buffer_capacity"`
-	SpoolDir       string `yaml:"spool_dir"`
+	MaxMessageSize      int64         `yaml:"max_message_size"`
+	BufferType          string        `yaml:"buffer_type"` // "disk", "memory", or "redis"
+	BufferCapacity      int           `yaml:"buffer_capacity"`
+	ScheduledCapacity   int           `yaml:"scheduled_capacity"`
+	MaxDeliveryAttempts int           `yaml:"max_delivery_attempts"`
+	MaxScheduleHorizon  time.Duration `yaml:"max_schedule_horizon"`
+	SpoolDir            string        `yaml:"spool_dir"`
 
 	// Redis Config (if BufferType == "redis")
 	RedisURL    string `yaml:"redis_url"`
@@ -66,6 +71,7 @@ func Load(configPath string) (*Config, error) {
 		Hostname:             "mail.example.com",
 		PortHTTP:             8080,
 		APIKey:               "",
+		AllowInsecureNoAuth:  false,
 		SMTPUser:             "relay_user",
 		SMTPPass:             "",
 		SubmissionHost:       "127.0.0.1:587",
@@ -79,8 +85,11 @@ func Load(configPath string) (*Config, error) {
 		TLSCertPath:          "",
 		TLSKeyPath:           "",
 		MaxMessageSize:       26214400, // 25 MB
-		BufferType:           "memory",
+		BufferType:           "disk",
 		BufferCapacity:       10000,
+		ScheduledCapacity:    10000,
+		MaxDeliveryAttempts:  5,
+		MaxScheduleHorizon:   30 * 24 * time.Hour,
 		SpoolDir:             "/var/spool/drop-relay",
 		RedisURL:             "redis://127.0.0.1:6379",
 		RedisStream:          "drop_relay_spool",
@@ -116,6 +125,11 @@ func Load(configPath string) (*Config, error) {
 	}
 	if v := os.Getenv("RELAY_API_KEY"); v != "" {
 		cfg.APIKey = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("ALLOW_INSECURE_NO_AUTH"); v != "" {
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			cfg.AllowInsecureNoAuth = b
+		}
 	}
 
 	if v := os.Getenv("SMTP_USER"); v != "" {
@@ -173,6 +187,21 @@ func Load(configPath string) (*Config, error) {
 			cfg.BufferCapacity = c
 		}
 	}
+	if v := os.Getenv("SCHEDULED_CAPACITY"); v != "" {
+		if c, err := strconv.Atoi(v); err == nil && c > 0 {
+			cfg.ScheduledCapacity = c
+		}
+	}
+	if v := os.Getenv("MAX_DELIVERY_ATTEMPTS"); v != "" {
+		if a, err := strconv.Atoi(v); err == nil && a > 0 {
+			cfg.MaxDeliveryAttempts = a
+		}
+	}
+	if v := os.Getenv("MAX_SCHEDULE_HORIZON"); v != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d > 0 {
+			cfg.MaxScheduleHorizon = d
+		}
+	}
 	if v := os.Getenv("RELAY_SPOOL_DIR"); v != "" {
 		cfg.SpoolDir = strings.TrimSpace(v)
 	} else if v := os.Getenv("SPOOL_DIR"); v != "" {
@@ -214,8 +243,6 @@ func loadYAML(path string, cfg *Config) error {
 
 func generateRandomHex(bytesCount int) string {
 	b := make([]byte, bytesCount)
-	if _, err := rand.Read(b); err != nil {
-		return "fallback_insecure_random_key"
-	}
+	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }

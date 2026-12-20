@@ -34,6 +34,30 @@ export SMTP_USER="${SMTP_USER:-relay_user}"
 export DKIM_SELECTOR="${DKIM_SELECTOR:-relay}"
 export MAX_MESSAGE_SIZE="${MAX_MESSAGE_SIZE:-26214400}"
 export SMTP_TLS_LOGLEVEL="${SMTP_TLS_LOGLEVEL:-1}"
+export BUFFER_TYPE="${BUFFER_TYPE:-disk}"
+export DESTINATION_CONCURRENCY_LIMIT="${DESTINATION_CONCURRENCY_LIMIT:-5}"
+export DESTINATION_RATE_DELAY="${DESTINATION_RATE_DELAY:-0s}"
+if [[ -z "${DESTINATION_FAILED_COHORT_LIMIT:-}" ]]; then
+    if [[ "$DESTINATION_RATE_DELAY" =~ ^0([[:alpha:]]*)?$ ]]; then
+        export DESTINATION_FAILED_COHORT_LIMIT="1"
+    else
+        # Non-zero rate_delay forces concurrency=1; raise cohort limit so one transient error doesn't stall a domain for 5m
+        export DESTINATION_FAILED_COHORT_LIMIT="20"
+    fi
+else
+    export DESTINATION_FAILED_COHORT_LIMIT
+fi
+export SUBMISSION_CONN_RATE_LIMIT="${SUBMISSION_CONN_RATE_LIMIT:-500}"
+export SUBMISSION_MSG_RATE_LIMIT="${SUBMISSION_MSG_RATE_LIMIT:-5000}"
+if [[ -z "${SMTP_TLS_SECURITY_LEVEL:-}" ]]; then
+    if [[ -n "${UPSTREAM_SMART_HOST:-}" ]]; then
+        export SMTP_TLS_SECURITY_LEVEL="encrypt"
+    else
+        export SMTP_TLS_SECURITY_LEVEL="may"
+    fi
+else
+    export SMTP_TLS_SECURITY_LEVEL
+fi
 
 # ── 2. Resolve Credentials & Secrets ──────────────────────────────────────────
 if [[ -z "${SMTP_PASS:-}" ]]; then
@@ -41,7 +65,7 @@ if [[ -z "${SMTP_PASS:-}" ]]; then
         SMTP_PASS=$(tr -d '\n\r' < /run/secrets/smtp_pass)
     else
         SMTP_PASS=$(openssl rand -hex 16)
-        echo "[INFO] Generated ephemeral submission password: ${SMTP_PASS}"
+        echo "[INFO] Generated ephemeral submission password (redacted from logs)."
     fi
 fi
 export SMTP_PASS
@@ -104,9 +128,10 @@ mech_list: PLAIN LOGIN CRAM-MD5 DIGEST-MD5
 log_level: 3
 EOF
 
-echo "$SMTP_PASS" | saslpasswd2 -p -c -u "$RELAY_DOMAIN" -a smtpd "$SMTP_USER"
-echo "$SMTP_PASS" | saslpasswd2 -p -c -u "$RELAY_HOSTNAME" -a smtpd "$SMTP_USER"
-echo "$SMTP_PASS" | saslpasswd2 -p -c -a smtpd "$SMTP_USER"
+rm -f /etc/sasl2/sasldb2
+printf '%s' "$SMTP_PASS" | saslpasswd2 -p -c -u "$RELAY_DOMAIN" -a smtpd "$SMTP_USER"
+printf '%s' "$SMTP_PASS" | saslpasswd2 -p -c -u "$RELAY_HOSTNAME" -a smtpd "$SMTP_USER"
+printf '%s' "$SMTP_PASS" | saslpasswd2 -p -c -a smtpd "$SMTP_USER"
 
 chown root:postfix /etc/sasl2/sasldb2
 chmod 640 /etc/sasl2/sasldb2
@@ -209,38 +234,59 @@ EOF
 chown root:nobody /etc/drop-relay/inbound.env
 chmod 640 /etc/drop-relay/inbound.env
 
+# Helper: normalize UPSTREAM_SMART_HOST into valid Postfix relayhost syntax ([host]:port or [host])
+format_relayhost() {
+    local raw="$1"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    if [[ "$raw" =~ ^\[[^][]+\](:[0-9]+)?$ ]]; then
+        printf '%s' "$raw"
+    elif [[ "$raw" =~ ^([^:]+):([0-9]+)$ ]]; then
+        printf '[%s]:%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    else
+        printf '[%s]' "$raw"
+    fi
+}
+
 # ── 7. Postfix Configuration Hydration ────────────────────────────────────────
 echo "[INFO] Hydrating Postfix configuration templates..."
-envsubst '${RELAY_HOSTNAME} ${RELAY_DOMAIN} ${TLS_CERT_PATH} ${TLS_KEY_PATH} ${MAX_MESSAGE_SIZE} ${SMTP_TLS_LOGLEVEL}' \
+envsubst '${RELAY_HOSTNAME} ${RELAY_DOMAIN} ${TLS_CERT_PATH} ${TLS_KEY_PATH} ${MAX_MESSAGE_SIZE} ${SMTP_TLS_LOGLEVEL} ${SMTP_TLS_SECURITY_LEVEL} ${DESTINATION_CONCURRENCY_LIMIT} ${DESTINATION_RATE_DELAY} ${DESTINATION_FAILED_COHORT_LIMIT}' \
     < /etc/postfix/main.cf.tpl > /etc/postfix/main.cf
-cp /etc/postfix/master.cf.tpl /etc/postfix/master.cf
+envsubst '${SUBMISSION_CONN_RATE_LIMIT} ${SUBMISSION_MSG_RATE_LIMIT}' \
+    < /etc/postfix/master.cf.tpl > /etc/postfix/master.cf
 
 # Optional Upstream Smart-Host Relay
 if [[ -n "${UPSTREAM_SMART_HOST:-}" ]]; then
-    echo "[INFO] Configuring upstream smart-host relay: [${UPSTREAM_SMART_HOST}]..."
-    DB_TYPE=$(postconf -h default_database_type 2>/dev/null || echo "lmdb")
+    FORMATTED_RELAYHOST=$(format_relayhost "$UPSTREAM_SMART_HOST")
+    echo "[INFO] Configuring upstream smart-host relay: ${FORMATTED_RELAYHOST}..."
     cat >> /etc/postfix/main.cf <<EOF
 
 # Upstream Smart Host Configuration
-relayhost = [${UPSTREAM_SMART_HOST}]
-smtp_sasl_auth_enable = yes
-smtp_sasl_password_maps = ${DB_TYPE}:/etc/postfix/sasl_passwd
-smtp_sasl_security_options = noanonymous
-smtp_tls_security_level = encrypt
+relayhost = ${FORMATTED_RELAYHOST}
 EOF
 
     if [[ -n "${UPSTREAM_AUTH_USER:-}" ]] && [[ -n "${UPSTREAM_AUTH_PASS:-}" ]]; then
-        echo "[${UPSTREAM_SMART_HOST}] ${UPSTREAM_AUTH_USER}:${UPSTREAM_AUTH_PASS}" > /etc/postfix/sasl_passwd
-        chmod 600 /etc/postfix/sasl_passwd
-        postmap "${DB_TYPE}:/etc/postfix/sasl_passwd"
+        DB_TYPE=$(postconf -h default_database_type 2>/dev/null || echo "lmdb")
+        cat >> /etc/postfix/main.cf <<EOF
+smtp_sasl_auth_enable = yes
+smtp_sasl_password_maps = ${DB_TYPE}:/etc/postfix/sasl_passwd
+smtp_sasl_security_options = noanonymous
+EOF
+        (
+            umask 077
+            printf '%s %s:%s\n' "$FORMATTED_RELAYHOST" "$UPSTREAM_AUTH_USER" "$UPSTREAM_AUTH_PASS" > /etc/postfix/sasl_passwd
+            postmap "${DB_TYPE}:/etc/postfix/sasl_passwd"
+            chmod 600 /etc/postfix/sasl_passwd*
+            rm -f /etc/postfix/sasl_passwd
+        )
     fi
 fi
 
 newaliases 2>/dev/null || true
 postfix set-permissions 2>/dev/null || true
 
-# Ensure spool directory exists with strict permissions
-SPOOL_DIR_VAL="${SPOOL_DIR:-/var/spool/drop-relay}"
+# Ensure spool directory exists with strict permissions (honor RELAY_SPOOL_DIR first)
+SPOOL_DIR_VAL="${RELAY_SPOOL_DIR:-${SPOOL_DIR:-/var/spool/drop-relay}}"
 mkdir -p "$SPOOL_DIR_VAL"
 chmod 750 "$SPOOL_DIR_VAL"
 

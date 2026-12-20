@@ -11,14 +11,19 @@ func NewBuffer(cfg *config.Config) (Buffer, error) {
 	switch cfg.BufferType {
 	case "redis":
 		return NewRedisBuffer(cfg.RedisURL, cfg.RedisStream, cfg.RedisGroup)
-	case "disk":
-		return NewDiskBuffer(cfg.SpoolDir, cfg.BufferCapacity)
+	case "disk", "":
+		return NewDiskBufferWithOptions(cfg.SpoolDir, DiskBufferOptions{
+			ReadyCapacity:     cfg.BufferCapacity,
+			ScheduledCapacity: cfg.ScheduledCapacity,
+			MaxAttempts:       cfg.MaxDeliveryAttempts,
+		})
 	case "memory":
-		fallthrough
+		return NewMemoryBufferWithOptions(MemoryBufferOptions{
+			ReadyCapacity:     cfg.BufferCapacity,
+			ScheduledCapacity: cfg.ScheduledCapacity,
+			MaxAttempts:       cfg.MaxDeliveryAttempts,
+		}), nil
 	default:
-		if cfg.BufferType != "memory" && cfg.BufferType != "" {
-			return nil, fmt.Errorf("unsupported buffer type: %s (valid options: memory, disk, redis)", cfg.BufferType)
-		}
-		return NewMemoryBuffer(cfg.BufferCapacity), nil
+		return nil, fmt.Errorf("unsupported buffer type: %s (valid options: disk, memory, redis)", cfg.BufferType)
 	}
 }

@@ -44,6 +44,14 @@ func runServer() {
 		log.Fatalf("[FATAL] Configuration load failed: %v", err)
 	}
 
+	// Fail-closed API authentication enforcement (Issue 3)
+	if cfg.APIKey == "" {
+		if !cfg.AllowInsecureNoAuth {
+			log.Fatalf("[FATAL] RELAY_API_KEY is required (fail-closed). Set RELAY_API_KEY or explicitly set ALLOW_INSECURE_NO_AUTH=true for local development.")
+		}
+		log.Printf("[WARN] SECURITY WARNING: RELAY_API_KEY is unset and ALLOW_INSECURE_NO_AUTH=true; POST /v1/send is running WITHOUT authentication!")
+	}
+
 	log.Printf("[INFO] Initializing drop-relay v%s (domain=%s, hostname=%s, buffer=%s)",
 		Version, cfg.Domain, cfg.Hostname, cfg.BufferType)
 

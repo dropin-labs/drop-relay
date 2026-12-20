@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/dropin-labs/drop-relay/internal/buffer"
 	"github.com/dropin-labs/drop-relay/internal/config"
@@ -14,13 +17,14 @@ import (
 
 func setupTestServer() (*Server, buffer.Buffer) {
 	cfg := &config.Config{
-		Domain:         "example.com",
-		Hostname:       "mail.example.com",
-		PortHTTP:       8080,
-		APIKey:         "secret-test-token",
-		BufferType:     "memory",
-		BufferCapacity: 100,
-		MaxMessageSize: 1048576,
+		Domain:             "example.com",
+		Hostname:           "mail.example.com",
+		PortHTTP:           8080,
+		APIKey:             "secret-test-token",
+		BufferType:         "memory",
+		BufferCapacity:     100,
+		MaxMessageSize:     1048576,
+		MaxScheduleHorizon: 30 * 24 * time.Hour,
 	}
 	buf := buffer.NewMemoryBuffer(100)
 	srv := NewServer(cfg, buf)
@@ -41,16 +45,46 @@ func TestServer_AuthUnauthorized(t *testing.T) {
 	}
 }
 
+func TestServer_FailClosedWhenAPIKeyEmpty(t *testing.T) {
+	cfg := &config.Config{
+		Domain:              "example.com",
+		PortHTTP:            8080,
+		APIKey:              "",
+		AllowInsecureNoAuth: false,
+		MaxMessageSize:      1048576,
+	}
+	buf := buffer.NewMemoryBuffer(10)
+	defer buf.Close()
+	srv := NewServer(cfg, buf)
+
+	body := `{"from":"a@example.com","to":"b@example.com","subject":"Hi","text":"Body"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/send", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected fail-closed 401 when APIKey empty and AllowInsecureNoAuth=false, got %d", rec.Code)
+	}
+
+	// Explicit opt-in allows unauthenticated local testing
+	cfg.AllowInsecureNoAuth = true
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/send", strings.NewReader(body))
+	rec2 := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 when AllowInsecureNoAuth=true, got %d", rec2.Code)
+	}
+}
+
 func TestServer_SendSuccess(t *testing.T) {
 	srv, buf := setupTestServer()
 	defer buf.Close()
 
 	payload := map[string]interface{}{
-		"from":     "alerts@example.com",
-		"to":       "user@example.com",
-		"subject":  "Test Alert",
-		"text":     "Everything is fine",
-		"html":     "<p>Everything is fine</p>",
+		"from":    "alerts@example.com",
+		"to":      "user@example.com",
+		"subject": "Test Alert",
+		"text":    "Everything is fine",
+		"html":    "<p>Everything is fine</p>",
 	}
 	body, _ := json.Marshal(payload)
 
@@ -79,11 +113,229 @@ func TestServer_SendSuccess(t *testing.T) {
 	}
 }
 
+func TestServer_AddressCanonicalizationAndCcBccValidation(t *testing.T) {
+	srv, buf := setupTestServer()
+	defer buf.Close()
+
+	// Display-name addresses in from/to/cc/bcc should canonicalize cleanly
+	payload := map[string]interface{}{
+		"from":    "Ops Team <ops@example.com>",
+		"to":      []string{"Alice <alice@example.com>"},
+		"cc":      []string{"Bob <bob@example.com>"},
+		"bcc":     []string{"Audit <audit@example.com>"},
+		"subject": "Canonical Test",
+		"text":    "Hello",
+		"headers": map[string]string{
+			"X-Trace-ID": "trace-42",
+			"Message-ID": "<custom-123@example.com>",
+		},
+	}
+	body, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer secret-test-token")
+	rec := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	msg, err := buf.Dequeue(context.Background())
+	if err != nil {
+		t.Fatalf("Dequeue failed: %v", err)
+	}
+	if msg.From != "ops@example.com" || msg.FromName != "Ops Team" {
+		t.Fatalf("unexpected canonical From/FromName: from=%q fromName=%q", msg.From, msg.FromName)
+	}
+	if len(msg.To) != 1 || msg.To[0] != "alice@example.com" {
+		t.Fatalf("unexpected canonical To: %+v", msg.To)
+	}
+	if len(msg.Cc) != 1 || msg.Cc[0] != "bob@example.com" {
+		t.Fatalf("unexpected canonical Cc: %+v", msg.Cc)
+	}
+	if len(msg.Bcc) != 1 || msg.Bcc[0] != "audit@example.com" {
+		t.Fatalf("unexpected canonical Bcc: %+v", msg.Bcc)
+	}
+	if msg.Headers["Message-ID"] != "<custom-123@example.com>" {
+		t.Fatalf("expected sanitized custom Message-ID, got %+v", msg.Headers)
+	}
+
+	// Reject malformed Cc, malformed Bcc, and non-string To elements
+	badCases := []struct {
+		name    string
+		payload string
+	}{
+		{"invalid_cc", `{"from":"a@example.com","to":"b@example.com","cc":["not-an-email"],"subject":"S","text":"T"}`},
+		{"invalid_bcc", `{"from":"a@example.com","to":"b@example.com","bcc":["bad"],"subject":"S","text":"T"}`},
+		{"non_string_to", `{"from":"a@example.com","to":["b@example.com",123],"subject":"S","text":"T"}`},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/send", strings.NewReader(tc.payload))
+			req.Header.Set("Authorization", "Bearer secret-test-token")
+			rec := httptest.NewRecorder()
+			srv.mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("expected 422 for %s, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestServer_RejectCRLFAndProtectedHeaders(t *testing.T) {
+	srv, buf := setupTestServer()
+	defer buf.Close()
+
+	cases := []struct {
+		name    string
+		payload map[string]interface{}
+	}{
+		{
+			name: "crlf_subject",
+			payload: map[string]interface{}{
+				"from": "a@example.com", "to": "b@example.com",
+				"subject": "Hello\r\nBcc: evil@attacker.com", "text": "Body",
+			},
+		},
+		{
+			name: "crlf_from_name",
+			payload: map[string]interface{}{
+				"from": "a@example.com", "from_name": "Ops\r\nX-Injected: 1",
+				"to": "b@example.com", "subject": "Hi", "text": "Body",
+			},
+		},
+		{
+			name: "crlf_header_value",
+			payload: map[string]interface{}{
+				"from": "a@example.com", "to": "b@example.com", "subject": "Hi", "text": "Body",
+				"headers": map[string]string{"X-Test": "ok\r\nBcc: leak@evil.com"},
+			},
+		},
+		{
+			name: "invalid_header_name",
+			payload: map[string]interface{}{
+				"from": "a@example.com", "to": "b@example.com", "subject": "Hi", "text": "Body",
+				"headers": map[string]string{"X Bad:Name": "val"},
+			},
+		},
+		{
+			name: "protected_from_lowercase",
+			payload: map[string]interface{}{
+				"from": "a@example.com", "to": "b@example.com", "subject": "Hi", "text": "Body",
+				"headers": map[string]string{"from": "spoof@evil.com"},
+			},
+		},
+		{
+			name: "protected_bcc",
+			payload: map[string]interface{}{
+				"from": "a@example.com", "to": "b@example.com", "subject": "Hi", "text": "Body",
+				"headers": map[string]string{"Bcc": "leak@evil.com"},
+			},
+		},
+		{
+			name: "protected_content_type",
+			payload: map[string]interface{}{
+				"from": "a@example.com", "to": "b@example.com", "subject": "Hi", "text": "Body",
+				"headers": map[string]string{"content-type": "text/plain"},
+			},
+		},
+		{
+			name: "invalid_message_id",
+			payload: map[string]interface{}{
+				"from": "a@example.com", "to": "b@example.com", "subject": "Hi", "text": "Body",
+				"headers": map[string]string{"Message-ID": "not-angle-bracketed"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(tc.payload)
+			req := httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewBuffer(body))
+			req.Header.Set("Authorization", "Bearer secret-test-token")
+			rec := httptest.NewRecorder()
+			srv.mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("expected 422 for %s, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestServer_PayloadTooLargeReturns413(t *testing.T) {
+	cfg := &config.Config{
+		Domain:         "example.com",
+		PortHTTP:       8080,
+		APIKey:         "secret-test-token",
+		MaxMessageSize: 4096, // small limit to test both raw and QP-expanded 413
+	}
+	buf := buffer.NewMemoryBuffer(10)
+	defer buf.Close()
+	srv := NewServer(cfg, buf)
+
+	// 1. Raw body > 4096 bytes -> 413
+	rawLarge, _ := json.Marshal(map[string]interface{}{
+		"from": "a@example.com", "to": "b@example.com", "subject": "Big",
+		"text": strings.Repeat("a", 5000),
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewBuffer(rawLarge))
+	req1.Header.Set("Authorization", "Bearer secret-test-token")
+	rec1 := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for raw oversized payload, got %d (%s)", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Raw JSON < 4096 bytes but UTF-8 QP expansion > 4096 bytes -> 413
+	qpLarge, _ := json.Marshal(map[string]interface{}{
+		"from": "a@example.com", "to": "b@example.com", "subject": "QP Big",
+		"text": strings.Repeat("é", 750), // 1500 raw UTF-8 bytes -> ~4500+ QP bytes
+	})
+	if len(qpLarge) >= 4096 {
+		t.Fatalf("test setup error: raw JSON should be < 4096, got %d", len(qpLarge))
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewBuffer(qpLarge))
+	req2.Header.Set("Authorization", "Bearer secret-test-token")
+	rec2 := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for QP-expanded oversized payload, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestGenerateMessageID_ZeroCollisionsUnderConcurrency(t *testing.T) {
+	const workers = 16
+	const perWorker = 6250 // 100,000 IDs total
+	results := make([][]string, workers)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ids := make([]string, perWorker)
+			for i := 0; i < perWorker; i++ {
+				ids[i] = generateMessageID()
+			}
+			results[idx] = ids
+		}(w)
+	}
+	wg.Wait()
+
+	seen := make(map[string]struct{}, workers*perWorker)
+	for _, batch := range results {
+		for _, id := range batch {
+			if _, dup := seen[id]; dup {
+				t.Fatalf("duplicate message ID detected: %s", id)
+			}
+			seen[id] = struct{}{}
+		}
+	}
+}
+
 func TestServer_HealthAndReady(t *testing.T) {
 	srv, buf := setupTestServer()
 	defer buf.Close()
 
-	// Healthz
 	reqHealth := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	recHealth := httptest.NewRecorder()
 	srv.mux.ServeHTTP(recHealth, reqHealth)
@@ -91,7 +343,6 @@ func TestServer_HealthAndReady(t *testing.T) {
 		t.Fatalf("Expected 200 OK for /healthz, got %d", recHealth.Code)
 	}
 
-	// Readyz
 	reqReady := httptest.NewRequest(http.MethodGet, "/readyz", nil)
 	recReady := httptest.NewRecorder()
 	srv.mux.ServeHTTP(recReady, reqReady)
@@ -99,7 +350,6 @@ func TestServer_HealthAndReady(t *testing.T) {
 		t.Fatalf("Expected 200 OK for /readyz, got %d", recReady.Code)
 	}
 
-	// Metrics
 	reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	recMetrics := httptest.NewRecorder()
 	srv.mux.ServeHTTP(recMetrics, reqMetrics)
@@ -176,5 +426,21 @@ func TestServer_SendScheduled_Validation(t *testing.T) {
 	srv.mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("Expected 422 for invalid delay, got %d", rec.Code)
+	}
+
+	// Delay exceeding MaxScheduleHorizon (30d)
+	payloadTooFar := map[string]interface{}{
+		"from":    "alerts@example.com",
+		"to":      "user@example.com",
+		"subject": "Way Too Far",
+		"delay":   "8760h",
+	}
+	body, _ = json.Marshal(payloadTooFar)
+	req = httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer secret-test-token")
+	rec = httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("Expected 422 for delay beyond horizon, got %d", rec.Code)
 	}
 }

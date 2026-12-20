@@ -53,8 +53,8 @@ smtpd_tls_mandatory_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
 smtpd_tls_mandatory_ciphers = high
 smtpd_tls_session_cache_database = lmdb:$data_directory/smtpd_scache
 
-# ── Outbound Remote Delivery TLS (Direct MX) ──────────────────────────────────
-smtp_tls_security_level = may
+# ── Outbound Remote Delivery TLS (Direct MX / Smart-Host) ─────────────────────
+smtp_tls_security_level = ${SMTP_TLS_SECURITY_LEVEL}
 smtp_tls_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
 smtp_tls_ciphers = high
 smtp_tls_mandatory_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
@@ -74,8 +74,9 @@ non_smtpd_milters = $smtpd_milters
 maximal_queue_lifetime = 2d
 bounce_queue_lifetime = 1d
 delay_warning_time = 0
-default_destination_concurrency_limit = 5
-default_destination_rate_delay = 1s
+default_destination_concurrency_limit = ${DESTINATION_CONCURRENCY_LIMIT}
+default_destination_rate_delay = ${DESTINATION_RATE_DELAY}
+default_destination_concurrency_failed_cohort_limit = ${DESTINATION_FAILED_COHORT_LIMIT}
 
 anvil_rate_time_unit = 60s
 smtpd_client_message_rate_limit = 100

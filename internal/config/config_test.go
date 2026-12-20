@@ -1,8 +1,8 @@
 package config
 
 import (
-	"os"
 	"testing"
+	"time"
 )
 
 func TestConfig_Defaults(t *testing.T) {
@@ -17,8 +17,17 @@ func TestConfig_Defaults(t *testing.T) {
 	if cfg.PortHTTP != 8080 {
 		t.Errorf("Expected port 8080, got %d", cfg.PortHTTP)
 	}
-	if cfg.BufferType != "memory" {
-		t.Errorf("Expected buffer type memory, got %s", cfg.BufferType)
+	if cfg.BufferType != "disk" {
+		t.Errorf("Expected default buffer type disk, got %s", cfg.BufferType)
+	}
+	if cfg.AllowInsecureNoAuth {
+		t.Errorf("Expected AllowInsecureNoAuth to default to false")
+	}
+	if cfg.MaxDeliveryAttempts != 5 {
+		t.Errorf("Expected MaxDeliveryAttempts 5, got %d", cfg.MaxDeliveryAttempts)
+	}
+	if cfg.MaxScheduleHorizon != 30*24*time.Hour {
+		t.Errorf("Expected MaxScheduleHorizon 720h, got %v", cfg.MaxScheduleHorizon)
 	}
 	if cfg.SMTPPass == "" {
 		t.Errorf("Expected generated SMTPPass, got empty")
@@ -26,14 +35,13 @@ func TestConfig_Defaults(t *testing.T) {
 }
 
 func TestConfig_EnvOverrides(t *testing.T) {
-	os.Setenv("RELAY_DOMAIN", "acme.org")
-	os.Setenv("RELAY_PORT_HTTP", "9090")
-	os.Setenv("BUFFER_TYPE", "redis")
-	defer func() {
-		os.Unsetenv("RELAY_DOMAIN")
-		os.Unsetenv("RELAY_PORT_HTTP")
-		os.Unsetenv("BUFFER_TYPE")
-	}()
+	t.Setenv("RELAY_DOMAIN", "acme.org")
+	t.Setenv("RELAY_PORT_HTTP", "9090")
+	t.Setenv("BUFFER_TYPE", "redis")
+	t.Setenv("ALLOW_INSECURE_NO_AUTH", "true")
+	t.Setenv("MAX_DELIVERY_ATTEMPTS", "8")
+	t.Setenv("SCHEDULED_CAPACITY", "2500")
+	t.Setenv("MAX_SCHEDULE_HORIZON", "48h")
 
 	cfg, err := Load("")
 	if err != nil {
@@ -51,5 +59,17 @@ func TestConfig_EnvOverrides(t *testing.T) {
 	}
 	if cfg.BufferType != "redis" {
 		t.Errorf("Expected buffer type redis, got %s", cfg.BufferType)
+	}
+	if !cfg.AllowInsecureNoAuth {
+		t.Errorf("Expected AllowInsecureNoAuth true")
+	}
+	if cfg.MaxDeliveryAttempts != 8 {
+		t.Errorf("Expected MaxDeliveryAttempts 8, got %d", cfg.MaxDeliveryAttempts)
+	}
+	if cfg.ScheduledCapacity != 2500 {
+		t.Errorf("Expected ScheduledCapacity 2500, got %d", cfg.ScheduledCapacity)
+	}
+	if cfg.MaxScheduleHorizon != 48*time.Hour {
+		t.Errorf("Expected MaxScheduleHorizon 48h, got %v", cfg.MaxScheduleHorizon)
 	}
 }

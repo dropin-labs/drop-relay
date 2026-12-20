@@ -15,7 +15,41 @@ var (
 	ErrNotFound = errors.New("message not found in buffer")
 	// ErrTimeout indicates a dequeue operation timed out.
 	ErrTimeout = errors.New("dequeue operation timed out")
+	// ErrPermanent indicates a non-retryable delivery failure (e.g. SMTP 5xx).
+	ErrPermanent = errors.New("permanent delivery failure")
 )
+
+type permanentError struct {
+	err error
+}
+
+func (e *permanentError) Error() string {
+	if e.err == nil {
+		return ErrPermanent.Error()
+	}
+	return e.err.Error()
+}
+
+func (e *permanentError) Unwrap() error {
+	return e.err
+}
+
+func (e *permanentError) Is(target error) bool {
+	return target == ErrPermanent
+}
+
+// MarkPermanent wraps err so buffer.Nack dead-letters the message immediately without retry.
+func MarkPermanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
+}
+
+// IsPermanent reports whether err represents a non-retryable delivery failure.
+func IsPermanent(err error) bool {
+	return errors.Is(err, ErrPermanent)
+}
 
 // Message encapsulates a normalized email ready for transport.
 type Message struct {

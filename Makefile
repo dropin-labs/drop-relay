@@ -60,7 +60,7 @@ docker-build:
 	docker build -f docker/Dockerfile -t ghcr.io/dropin-labs/drop-relay:latest .
 
 docker-up:
-	docker compose -f docker/docker-compose.yml up -d
+	docker compose up -d
 
 docker-down:
-	docker compose -f docker/docker-compose.yml down
+	docker compose down

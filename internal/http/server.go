@@ -1,12 +1,16 @@
 package http
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/mail"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -15,6 +19,22 @@ import (
 	"github.com/dropin-labs/drop-relay/internal/metrics"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+// protectedHeaders lists structural or spoofable headers callers cannot override via POST /v1/send.
+var protectedHeaders = map[string]struct{}{
+	"from":                      {},
+	"to":                        {},
+	"cc":                        {},
+	"bcc":                       {},
+	"date":                      {},
+	"mime-version":              {},
+	"content-type":              {},
+	"content-transfer-encoding": {},
+	"dkim-signature":            {},
+	"received":                  {},
+	"return-path":               {},
+	"sender":                    {},
+}
 
 // Server implements the HTTP ingestion and observability API.
 type Server struct {
@@ -68,11 +88,12 @@ func NewServer(cfg *config.Config, buf buffer.Buffer) *Server {
 	mux.Handle("GET /metrics", promhttp.Handler())
 
 	s.server = &http.Server{
-		Addr:         fmt.Sprintf(":%d", cfg.PortHTTP),
-		Handler:      mux,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:              fmt.Sprintf(":%d", cfg.PortHTTP),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	return s
@@ -83,22 +104,30 @@ func (s *Server) ListenAndServe() error {
 	return s.server.ListenAndServe()
 }
 
-// Close gracefully closes the HTTP server.
+// Close closes the HTTP server.
 func (s *Server) Close() error {
 	return s.server.Close()
 }
 
-// authMiddleware enforces Bearer token authentication via RELAY_API_KEY.
+// authMiddleware enforces fail-closed Bearer token authentication via RELAY_API_KEY.
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.APIKey != "" {
-			authHeader := r.Header.Get("Authorization")
-			expected := "Bearer " + s.cfg.APIKey
-			if subtle.ConstantTimeCompare([]byte(authHeader), []byte(expected)) != 1 {
-				s.jsonError(w, http.StatusUnauthorized, "Unauthorized: Invalid or missing API key")
-				metrics.IngestedTotal.WithLabelValues("http", "unauthorized").Inc()
+		if s.cfg.APIKey == "" {
+			if s.cfg.AllowInsecureNoAuth {
+				next(w, r)
 				return
 			}
+			s.jsonError(w, http.StatusUnauthorized, "Unauthorized: API authentication is not configured")
+			metrics.IngestedTotal.WithLabelValues("http", "unauthorized").Inc()
+			return
+		}
+
+		authHeader := r.Header.Get("Authorization")
+		expected := "Bearer " + s.cfg.APIKey
+		if subtle.ConstantTimeCompare([]byte(authHeader), []byte(expected)) != 1 {
+			s.jsonError(w, http.StatusUnauthorized, "Unauthorized: Invalid or missing API key")
+			metrics.IngestedTotal.WithLabelValues("http", "unauthorized").Inc()
+			return
 		}
 		next(w, r)
 	}
@@ -111,8 +140,14 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		s.jsonError(w, http.StatusBadRequest, "Payload size exceeds maximum allowed limit or read failed")
-		metrics.IngestedTotal.WithLabelValues("http", "rejected_payload_size").Inc()
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			s.jsonError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Payload exceeds maximum allowed size (%d bytes)", s.cfg.MaxMessageSize))
+			metrics.IngestedTotal.WithLabelValues("http", "rejected_payload_size").Inc()
+			return
+		}
+		s.jsonError(w, http.StatusBadRequest, "Failed reading request payload")
+		metrics.IngestedTotal.WithLabelValues("http", "read_error").Inc()
 		return
 	}
 
@@ -123,50 +158,105 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate From
-	fromAddr := strings.TrimSpace(req.From)
-	if fromAddr == "" {
-		s.jsonError(w, http.StatusUnprocessableEntity, "Field 'from' is required")
-		metrics.IngestedTotal.WithLabelValues("http", "invalid_from").Inc()
-		return
-	}
-	if _, err := mail.ParseAddress(fromAddr); err != nil {
+	// Validate & canonicalize From
+	parsedFrom, err := parseStrictAddress(req.From)
+	if err != nil {
 		s.jsonError(w, http.StatusUnprocessableEntity, "Invalid email address in 'from': "+err.Error())
 		metrics.IngestedTotal.WithLabelValues("http", "invalid_from").Inc()
 		return
 	}
 
-	// Normalize & Validate Recipients
-	recipients, err := extractRecipients(req.To)
-	if err != nil || len(recipients) == 0 {
+	fromName := strings.TrimSpace(req.FromName)
+	if fromName == "" && parsedFrom.Name != "" {
+		fromName = strings.TrimSpace(parsedFrom.Name)
+	}
+	if containsHeaderControl(fromName) {
+		s.jsonError(w, http.StatusUnprocessableEntity, "Field 'from_name' must not contain CR, LF, or NUL characters")
+		metrics.IngestedTotal.WithLabelValues("http", "invalid_header").Inc()
+		return
+	}
+	if containsHeaderControl(req.Subject) {
+		s.jsonError(w, http.StatusUnprocessableEntity, "Field 'subject' must not contain CR, LF, or NUL characters")
+		metrics.IngestedTotal.WithLabelValues("http", "invalid_header").Inc()
+		return
+	}
+
+	// Normalize & validate To recipients
+	rawRecipients, err := extractRecipients(req.To)
+	if err != nil || len(rawRecipients) == 0 {
 		s.jsonError(w, http.StatusUnprocessableEntity, "Field 'to' must contain at least one valid email address")
 		metrics.IngestedTotal.WithLabelValues("http", "invalid_to").Inc()
 		return
 	}
-
-	for _, to := range recipients {
-		if _, err := mail.ParseAddress(to); err != nil {
-			s.jsonError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Invalid recipient email '%s': %v", to, err))
+	recipients := make([]string, 0, len(rawRecipients))
+	for _, rawTo := range rawRecipients {
+		parsed, err := parseStrictAddress(rawTo)
+		if err != nil {
+			s.jsonError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Invalid recipient email '%s': %v", rawTo, err))
 			metrics.IngestedTotal.WithLabelValues("http", "invalid_to").Inc()
 			return
 		}
+		recipients = append(recipients, parsed.Address)
 	}
 
-	// Validate & Parse Scheduling (send_at or delay)
+	// Normalize & validate Cc recipients
+	var ccRecipients []string
+	if len(req.Cc) > 0 {
+		ccRecipients = make([]string, 0, len(req.Cc))
+		for _, rawCc := range req.Cc {
+			parsed, err := parseStrictAddress(rawCc)
+			if err != nil {
+				s.jsonError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Invalid cc email '%s': %v", rawCc, err))
+				metrics.IngestedTotal.WithLabelValues("http", "invalid_cc").Inc()
+				return
+			}
+			ccRecipients = append(ccRecipients, parsed.Address)
+		}
+	}
+
+	// Normalize & validate Bcc recipients
+	var bccRecipients []string
+	if len(req.Bcc) > 0 {
+		bccRecipients = make([]string, 0, len(req.Bcc))
+		for _, rawBcc := range req.Bcc {
+			parsed, err := parseStrictAddress(rawBcc)
+			if err != nil {
+				s.jsonError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Invalid bcc email '%s': %v", rawBcc, err))
+				metrics.IngestedTotal.WithLabelValues("http", "invalid_bcc").Inc()
+				return
+			}
+			bccRecipients = append(bccRecipients, parsed.Address)
+		}
+	}
+
+	// Validate & canonicalize custom headers (block CWE-93 CRLF injection & spoofing)
+	sanitizedHeaders, err := validateCustomHeaders(req.Headers)
+	if err != nil {
+		s.jsonError(w, http.StatusUnprocessableEntity, err.Error())
+		metrics.IngestedTotal.WithLabelValues("http", "invalid_header").Inc()
+		return
+	}
+
+	// Validate & parse scheduling (send_at or delay)
 	if req.SendAt != "" && req.Delay != "" {
 		s.jsonError(w, http.StatusUnprocessableEntity, "Cannot specify both 'send_at' and 'delay'")
 		return
 	}
 
 	var sendAt time.Time
+	now := time.Now().UTC()
 	if req.Delay != "" {
 		d, err := time.ParseDuration(req.Delay)
 		if err != nil || d < 0 {
 			s.jsonError(w, http.StatusUnprocessableEntity, "Invalid duration in 'delay'; must be valid duration format (e.g. '10s', '5m', '1h')")
 			return
 		}
+		if s.cfg.MaxScheduleHorizon > 0 && d > s.cfg.MaxScheduleHorizon {
+			s.jsonError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Field 'delay' exceeds maximum allowed schedule horizon (%s)", s.cfg.MaxScheduleHorizon))
+			return
+		}
 		if d > 0 {
-			sendAt = time.Now().UTC().Add(d)
+			sendAt = now.Add(d)
 		}
 	} else if req.SendAt != "" {
 		t, err := time.Parse(time.RFC3339, req.SendAt)
@@ -175,6 +265,10 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sendAt = t.UTC()
+		if s.cfg.MaxScheduleHorizon > 0 && sendAt.Sub(now) > s.cfg.MaxScheduleHorizon {
+			s.jsonError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Field 'send_at' exceeds maximum allowed schedule horizon (%s)", s.cfg.MaxScheduleHorizon))
+			return
+		}
 	}
 
 	// Normalize HTML Document Structure
@@ -187,26 +281,33 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	textBody := strings.ReplaceAll(req.Text, "\r\n", "\n")
 	textBody = strings.ReplaceAll(textBody, "\n", "\r\n")
 
-	// Message ID generation
-	msgID := fmt.Sprintf("msg_%d_%s", time.Now().UnixNano(), s.cfg.Domain)
+	// Zero-allocation MIME / Quoted-Printable expanded-size guard against downstream Postfix 552
+	if s.cfg.MaxMessageSize > 0 && estimateMIMESize(&req, sanitizedHeaders, htmlBody, textBody) > s.cfg.MaxMessageSize {
+		s.jsonError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Encoded MIME message exceeds maximum allowed size (%d bytes)", s.cfg.MaxMessageSize))
+		metrics.IngestedTotal.WithLabelValues("http", "rejected_payload_size").Inc()
+		return
+	}
+
+	// Collision-free message ID (millisecond hex + 128-bit CSPRNG)
+	msgID := generateMessageID()
 
 	msg := &buffer.Message{
 		ID:         msgID,
-		From:       fromAddr,
-		FromName:   strings.TrimSpace(req.FromName),
+		From:       parsedFrom.Address,
+		FromName:   fromName,
 		To:         recipients,
-		Cc:         req.Cc,
-		Bcc:        req.Bcc,
+		Cc:         ccRecipients,
+		Bcc:        bccRecipients,
 		Subject:    req.Subject,
 		Text:       textBody,
 		HTML:       htmlBody,
-		Headers:    req.Headers,
+		Headers:    sanitizedHeaders,
 		SendAt:     sendAt,
 		EnqueuedAt: time.Now().UTC(),
 	}
 
 	if err := s.buffer.Enqueue(r.Context(), msg); err != nil {
-		if err == buffer.ErrBufferFull {
+		if errors.Is(err, buffer.ErrBufferFull) {
 			s.jsonError(w, http.StatusServiceUnavailable, "Relay spool buffer full; backpressure active")
 			metrics.IngestedTotal.WithLabelValues("http", "buffer_full").Inc()
 			return
@@ -268,6 +369,126 @@ func (s *Server) jsonError(w http.ResponseWriter, code int, message string) {
 	_ = json.NewEncoder(w).Encode(ErrorResponse{Error: message})
 }
 
+func generateMessageID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("msg_%x_%s", time.Now().UTC().UnixMilli(), hex.EncodeToString(b[:]))
+}
+
+func parseStrictAddress(raw string) (*mail.Address, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("address is required")
+	}
+	if containsHeaderControl(trimmed) {
+		return nil, fmt.Errorf("address must not contain CR, LF, or NUL characters")
+	}
+	addr, err := mail.ParseAddress(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if containsHeaderControl(addr.Address) || containsHeaderControl(addr.Name) {
+		return nil, fmt.Errorf("parsed address contains forbidden control characters")
+	}
+	at := strings.LastIndex(addr.Address, "@")
+	if at <= 0 || at == len(addr.Address)-1 {
+		return nil, fmt.Errorf("missing local or domain part")
+	}
+	if strings.ContainsAny(addr.Address, " \t<>") {
+		return nil, fmt.Errorf("address contains invalid characters")
+	}
+	return addr, nil
+}
+
+func containsHeaderControl(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
+func isValidHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	// RFC 5322 ftext: printable US-ASCII characters (33..126) except ':' (58)
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 33 || c > 126 || c == ':' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidMessageID(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	if len(trimmed) < 5 || !strings.HasPrefix(trimmed, "<") || !strings.HasSuffix(trimmed, ">") {
+		return false
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	if strings.ContainsAny(inner, " \t\r\n\x00<>") {
+		return false
+	}
+	at := strings.IndexByte(inner, '@')
+	return at > 0 && at < len(inner)-1 && strings.LastIndexByte(inner, '@') == at
+}
+
+func validateCustomHeaders(raw map[string]string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if !isValidHeaderName(k) {
+			return nil, fmt.Errorf("invalid header name %q: must conform to RFC 5322 field-name", k)
+		}
+		if containsHeaderControl(v) {
+			return nil, fmt.Errorf("header %q value must not contain CR, LF, or NUL characters", k)
+		}
+		lower := strings.ToLower(k)
+		if _, blocked := protectedHeaders[lower]; blocked {
+			return nil, fmt.Errorf("header %q is protected and cannot be overridden", k)
+		}
+		if lower == "message-id" {
+			if !isValidMessageID(v) {
+				return nil, fmt.Errorf("invalid Message-ID header format; expected <id@domain>")
+			}
+			out["Message-ID"] = strings.TrimSpace(v)
+			continue
+		}
+		canon := textproto.CanonicalMIMEHeaderKey(k)
+		out[canon] = v
+	}
+	return out, nil
+}
+
+func estimateMIMESize(req *SendRequest, headers map[string]string, htmlBody, textBody string) int64 {
+	// Base headers and multipart boundary overhead
+	var est int64 = 1024
+	est += int64(len(req.From) + len(req.FromName) + len(req.Subject))
+	for k, v := range headers {
+		est += int64(len(k) + len(v) + 4)
+	}
+	est += estimateQPBytes(textBody)
+	est += estimateQPBytes(htmlBody)
+	return est
+}
+
+func estimateQPBytes(s string) int64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var n int64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '=' || c > 126 || (c < 32 && c != '\r' && c != '\n' && c != '\t') {
+			n += 3
+		} else {
+			n++
+		}
+	}
+	n += (n / 73) * 3
+	return n
+}
+
 func extractRecipients(raw interface{}) ([]string, error) {
 	switch v := raw.(type) {
 	case string:
@@ -277,19 +498,27 @@ func extractRecipients(raw interface{}) ([]string, error) {
 		}
 		return []string{trimmed}, nil
 	case []interface{}:
-		var out []string
+		out := make([]string, 0, len(v))
 		for _, item := range v {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("recipient list must contain only strings")
 			}
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				return nil, fmt.Errorf("recipient list contains empty entry")
+			}
+			out = append(out, trimmed)
 		}
 		return out, nil
 	case []string:
-		var out []string
+		out := make([]string, 0, len(v))
 		for _, item := range v {
-			if strings.TrimSpace(item) != "" {
-				out = append(out, strings.TrimSpace(item))
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" {
+				return nil, fmt.Errorf("recipient list contains empty entry")
 			}
+			out = append(out, trimmed)
 		}
 		return out, nil
 	default:

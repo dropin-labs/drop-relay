@@ -3,35 +3,64 @@ package buffer
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/dropin-labs/drop-relay/internal/metrics"
 )
+
+// MemoryBufferOptions tunes capacity and retry limits for MemoryBuffer.
+type MemoryBufferOptions struct {
+	ReadyCapacity     int
+	ScheduledCapacity int
+	MaxAttempts       int
+}
 
 // MemoryBuffer is an in-memory channel-backed buffer with bounded capacity and in-flight tracking.
 type MemoryBuffer struct {
-	queue    chan *Message
-	inFlight map[string]*Message
-	mu       sync.RWMutex
-	capacity int
-	closed   atomic.Bool
-	stopCh   chan struct{}
-	sendWg   sync.WaitGroup
-	timersMu sync.Mutex
-	timers   map[string]*time.Timer
+	queue             chan *Message
+	inFlight          map[string]*Message
+	mu                sync.RWMutex
+	capacity          int
+	scheduledCapacity int
+	maxAttempts       int
+	closed            atomic.Bool
+	stopCh            chan struct{}
+	sendWg            sync.WaitGroup
+	timersMu          sync.Mutex
+	timers            map[string]*time.Timer
 }
 
-// NewMemoryBuffer creates a thread-safe bounded in-memory buffer.
+// NewMemoryBuffer creates a thread-safe bounded in-memory buffer with default options.
 func NewMemoryBuffer(capacity int) *MemoryBuffer {
-	if capacity <= 0 {
-		capacity = 10000
+	return NewMemoryBufferWithOptions(MemoryBufferOptions{
+		ReadyCapacity:     capacity,
+		ScheduledCapacity: capacity,
+		MaxAttempts:       defaultMaxDeliveryAttempts,
+	})
+}
+
+// NewMemoryBufferWithOptions creates a thread-safe bounded in-memory buffer.
+func NewMemoryBufferWithOptions(opts MemoryBufferOptions) *MemoryBuffer {
+	if opts.ReadyCapacity <= 0 {
+		opts.ReadyCapacity = 10000
+	}
+	if opts.ScheduledCapacity <= 0 {
+		opts.ScheduledCapacity = opts.ReadyCapacity
+	}
+	if opts.MaxAttempts <= 0 {
+		opts.MaxAttempts = defaultMaxDeliveryAttempts
 	}
 	return &MemoryBuffer{
-		queue:    make(chan *Message, capacity),
-		inFlight: make(map[string]*Message),
-		capacity: capacity,
-		stopCh:   make(chan struct{}),
-		timers:   make(map[string]*time.Timer),
+		queue:             make(chan *Message, opts.ReadyCapacity),
+		inFlight:          make(map[string]*Message),
+		capacity:          opts.ReadyCapacity,
+		scheduledCapacity: opts.ScheduledCapacity,
+		maxAttempts:       opts.MaxAttempts,
+		stopCh:            make(chan struct{}),
+		timers:            make(map[string]*time.Timer),
 	}
 }
 
@@ -50,8 +79,7 @@ func (b *MemoryBuffer) Enqueue(ctx context.Context, msg *Message) error {
 	}
 
 	if !msg.SendAt.IsZero() && msg.SendAt.After(time.Now().UTC()) {
-		b.schedule(msg)
-		return nil
+		return b.schedule(msg)
 	}
 
 	select {
@@ -66,18 +94,23 @@ func (b *MemoryBuffer) Enqueue(ctx context.Context, msg *Message) error {
 	}
 }
 
-func (b *MemoryBuffer) schedule(msg *Message) {
+func (b *MemoryBuffer) schedule(msg *Message) error {
 	delay := time.Until(msg.SendAt)
 	if delay <= 0 {
-		b.sendQueue(msg)
-		return
+		if !b.sendQueue(msg) {
+			return ErrBufferClosed
+		}
+		return nil
 	}
 
 	b.timersMu.Lock()
 	defer b.timersMu.Unlock()
 
 	if b.closed.Load() {
-		return
+		return ErrBufferClosed
+	}
+	if _, exists := b.timers[msg.ID]; !exists && len(b.timers) >= b.scheduledCapacity {
+		return ErrBufferFull
 	}
 
 	timer := time.AfterFunc(delay, func() {
@@ -88,7 +121,11 @@ func (b *MemoryBuffer) schedule(msg *Message) {
 		b.sendQueue(msg)
 	})
 
+	if prev, ok := b.timers[msg.ID]; ok {
+		prev.Stop()
+	}
 	b.timers[msg.ID] = timer
+	return nil
 }
 
 func (b *MemoryBuffer) sendQueue(msg *Message) bool {
@@ -159,8 +196,9 @@ func (b *MemoryBuffer) Ack(_ context.Context, id string) error {
 	return nil
 }
 
-// Nack handles failed processing by incrementing retry counter and scheduling re-enqueue with backoff.
-func (b *MemoryBuffer) Nack(ctx context.Context, id string, err error) error {
+// Nack handles failed processing by incrementing retry counter and scheduling re-enqueue with backoff,
+// or dropping immediately on permanent errors / retry exhaustion.
+func (b *MemoryBuffer) Nack(_ context.Context, id string, err error) error {
 	b.mu.Lock()
 	msg, exists := b.inFlight[id]
 	if exists {
@@ -177,21 +215,38 @@ func (b *MemoryBuffer) Nack(ctx context.Context, id string, err error) error {
 		msg.LastError = err.Error()
 	}
 
-	const maxAttempts = 5
-	if msg.Attempts >= maxAttempts {
-		// Exceeded max retry attempts; discard from active buffer
-		return fmt.Errorf("message %s dropped: exceeded max retry attempts (%d)", id, maxAttempts)
+	permanent := IsPermanent(err)
+	if permanent || msg.Attempts >= b.maxAttempts {
+		reason := "max_attempts"
+		if permanent {
+			reason = "permanent_smtp_error"
+		}
+		metrics.DeadLetteredTotal.WithLabelValues(reason).Inc()
+		log.Printf("[ERROR] MemoryBuffer dropped message: id=%s attempts=%d reason=%s err=%v", id, msg.Attempts, reason, err)
+		return fmt.Errorf("message %s dropped (%s after %d attempts): %w", id, reason, msg.Attempts, err)
 	}
 
-	// Schedule exponential backoff in background goroutine
-	backoff := time.Duration(1<<uint(msg.Attempts-1)) * time.Second
-	go func() {
-		select {
-		case <-time.After(backoff):
-			_ = b.Enqueue(context.Background(), msg)
-		case <-b.stopCh:
-		}
-	}()
+	// Schedule capped exponential backoff without dropping when queue is temporarily full.
+	backoff := computeBackoffDelay(msg.Attempts)
+	msg.SendAt = time.Now().UTC().Add(backoff)
+
+	b.timersMu.Lock()
+	if b.closed.Load() {
+		b.timersMu.Unlock()
+		return ErrBufferClosed
+	}
+	timer := time.AfterFunc(backoff, func() {
+		b.timersMu.Lock()
+		delete(b.timers, msg.ID)
+		b.timersMu.Unlock()
+
+		b.sendQueue(msg)
+	})
+	if prev, ok := b.timers[msg.ID]; ok {
+		prev.Stop()
+	}
+	b.timers[msg.ID] = timer
+	b.timersMu.Unlock()
 
 	return nil
 }

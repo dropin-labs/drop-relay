@@ -9,8 +9,10 @@ import (
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -91,7 +93,8 @@ func (d *Dispatcher) worker(_ int) {
 			continue
 		}
 
-		// Safeguard against prematurely dequeued scheduled messages
+		// Safeguard against slightly early dequeued scheduled messages (jitter <= 200ms).
+		// Never Ack prematurely before durable re-enqueue.
 		if !msg.SendAt.IsZero() && time.Now().UTC().Before(msg.SendAt) {
 			delay := time.Until(msg.SendAt)
 			if delay > 0 && delay <= 200*time.Millisecond {
@@ -100,13 +103,9 @@ func (d *Dispatcher) worker(_ int) {
 					return
 				case <-time.After(delay):
 				}
-			} else {
-				// Re-enqueue after remaining duration so worker is not blocked
-				go func(m *buffer.Message, waitDur time.Duration) {
-					time.Sleep(waitDur)
-					_ = d.buffer.Enqueue(context.Background(), m)
-				}(msg, delay)
-				_ = d.buffer.Ack(context.Background(), msg.ID)
+			} else if delay > 200*time.Millisecond {
+				// Return to buffer via Nack or wait if shutting down without deleting spool file.
+				_ = d.buffer.Nack(context.Background(), msg.ID, fmt.Errorf("scheduled delivery not yet due (%s remaining)", delay))
 				continue
 			}
 		}
@@ -179,14 +178,11 @@ func (d *Dispatcher) deliverMessage(msg *buffer.Message) error {
 		return fmt.Errorf("MAIL FROM <%s> rejected: %w", msg.From, err)
 	}
 
-	allRecipients := append(append([]string{}, msg.To...), msg.Cc...)
-	allRecipients = append(allRecipients, msg.Bcc...)
+	allRecipients := deduplicateRecipients(msg.To, msg.Cc, msg.Bcc)
 
 	for _, rcpt := range allRecipients {
-		if strings.TrimSpace(rcpt) != "" {
-			if err = client.Rcpt(strings.TrimSpace(rcpt)); err != nil {
-				return fmt.Errorf("RCPT TO <%s> rejected: %w", rcpt, err)
-			}
+		if err = client.Rcpt(rcpt); err != nil {
+			return fmt.Errorf("RCPT TO <%s> rejected: %w", rcpt, err)
 		}
 	}
 
@@ -206,31 +202,42 @@ func (d *Dispatcher) deliverMessage(msg *buffer.Message) error {
 func (d *Dispatcher) buildMIMEMessage(msg *buffer.Message) ([]byte, error) {
 	var buf bytes.Buffer
 
-	// Headers
-	fromHeader := msg.From
+	// Format From header safely via net/mail (handles quotes, backslashes, and RFC 2047)
+	cleanFrom := stripHeaderControls(strings.TrimSpace(msg.From))
+	fromHeader := cleanFrom
 	if msg.FromName != "" {
-		cleanName := strings.ReplaceAll(msg.FromName, "\"", "")
-		if !isASCII(cleanName) {
-			fromHeader = fmt.Sprintf("%s <%s>", mime.QEncoding.Encode("utf-8", cleanName), msg.From)
-		} else {
-			fromHeader = fmt.Sprintf("\"%s\" <%s>", cleanName, msg.From)
+		cleanName := stripHeaderControls(strings.TrimSpace(msg.FromName))
+		if cleanName != "" {
+			fromHeader = (&mail.Address{Name: cleanName, Address: cleanFrom}).String()
 		}
 	}
 
 	headers := make(map[string]string)
 	for k, v := range msg.Headers {
-		headers[k] = v
+		if !isValidMIMEHeaderName(k) {
+			continue
+		}
+		lower := strings.ToLower(k)
+		if isProtectedHeader(lower) {
+			continue
+		}
+		cleanVal := stripHeaderControls(v)
+		if lower == "message-id" {
+			headers["Message-ID"] = cleanVal
+			continue
+		}
+		headers[textproto.CanonicalMIMEHeaderKey(k)] = cleanVal
 	}
 
 	headers["From"] = fromHeader
-	headers["To"] = strings.Join(msg.To, ", ")
+	headers["To"] = stripHeaderControls(strings.Join(msg.To, ", "))
 	if len(msg.Cc) > 0 {
-		headers["Cc"] = strings.Join(msg.Cc, ", ")
+		headers["Cc"] = stripHeaderControls(strings.Join(msg.Cc, ", "))
 	}
-	headers["Subject"] = encodeHeaderWord(msg.Subject)
+	headers["Subject"] = encodeHeaderWord(stripHeaderControls(msg.Subject))
 	headers["Date"] = time.Now().UTC().Format(time.RFC1123Z)
 	if _, ok := headers["Message-ID"]; !ok {
-		headers["Message-ID"] = fmt.Sprintf("<%s@%s>", msg.ID, d.cfg.Domain)
+		headers["Message-ID"] = fmt.Sprintf("<%s@%s>", stripHeaderControls(msg.ID), stripHeaderControls(d.cfg.Domain))
 	}
 	headers["MIME-Version"] = "1.0"
 
@@ -239,9 +246,7 @@ func (d *Dispatcher) buildMIMEMessage(msg *buffer.Message) ([]byte, error) {
 		mpWriter := multipart.NewWriter(&buf)
 		headers["Content-Type"] = fmt.Sprintf("multipart/alternative; boundary=\"%s\"", mpWriter.Boundary())
 
-		for k, v := range headers {
-			buf.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
-		}
+		writeSortedHeaders(&buf, headers)
 		buf.WriteString("\r\n")
 
 		// Text Part (Quoted-Printable for robust non-ASCII & line wrapping)
@@ -252,7 +257,9 @@ func (d *Dispatcher) buildMIMEMessage(msg *buffer.Message) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		partText.Write(encodeQuotedPrintable(msg.Text))
+		if _, err := partText.Write(encodeQuotedPrintable(msg.Text)); err != nil {
+			return nil, err
+		}
 
 		// HTML Part (Quoted-Printable for robust non-ASCII & line wrapping)
 		htmlHeader := make(textproto.MIMEHeader)
@@ -262,7 +269,9 @@ func (d *Dispatcher) buildMIMEMessage(msg *buffer.Message) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		partHTML.Write(encodeQuotedPrintable(msg.HTML))
+		if _, err := partHTML.Write(encodeQuotedPrintable(msg.HTML)); err != nil {
+			return nil, err
+		}
 
 		if err := mpWriter.Close(); err != nil {
 			return nil, err
@@ -274,9 +283,7 @@ func (d *Dispatcher) buildMIMEMessage(msg *buffer.Message) ([]byte, error) {
 	if msg.HTML != "" {
 		headers["Content-Type"] = "text/html; charset=UTF-8"
 		headers["Content-Transfer-Encoding"] = "quoted-printable"
-		for k, v := range headers {
-			buf.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
-		}
+		writeSortedHeaders(&buf, headers)
 		buf.WriteString("\r\n")
 		buf.Write(encodeQuotedPrintable(msg.HTML))
 		return buf.Bytes(), nil
@@ -285,26 +292,93 @@ func (d *Dispatcher) buildMIMEMessage(msg *buffer.Message) ([]byte, error) {
 	// Single-part Plain Text
 	headers["Content-Type"] = "text/plain; charset=UTF-8"
 	headers["Content-Transfer-Encoding"] = "quoted-printable"
-	for k, v := range headers {
-		buf.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
-	}
+	writeSortedHeaders(&buf, headers)
 	buf.WriteString("\r\n")
 	buf.Write(encodeQuotedPrintable(msg.Text))
 	return buf.Bytes(), nil
 }
 
-// encodeHeaderWord encodes a header string using RFC 2047 Q-Encoding if it contains non-ASCII runes.
+func writeSortedHeaders(buf *bytes.Buffer, headers map[string]string) {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		buf.WriteString(k)
+		buf.WriteString(": ")
+		buf.WriteString(headers[k])
+		buf.WriteString("\r\n")
+	}
+}
+
+func deduplicateRecipients(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, grp := range groups {
+		for _, r := range grp {
+			trimmed := strings.TrimSpace(r)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func stripHeaderControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func isValidMIMEHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 33 || c > 126 || c == ':' {
+			return false
+		}
+	}
+	return true
+}
+
+func isProtectedHeader(lower string) bool {
+	switch lower {
+	case "from", "to", "cc", "bcc", "date", "mime-version",
+		"content-type", "content-transfer-encoding",
+		"dkim-signature", "received", "return-path", "sender":
+		return true
+	default:
+		return false
+	}
+}
+
+// encodeHeaderWord encodes a header string using RFC 2047 Q-Encoding if it contains non-ASCII or control runes.
 func encodeHeaderWord(s string) string {
-	if isASCII(s) {
+	s = stripHeaderControls(s)
+	if isPrintableASCII(s) {
 		return s
 	}
 	return mime.QEncoding.Encode("utf-8", s)
 }
 
-// isASCII returns true if all bytes in s are within standard 7-bit US-ASCII range.
-func isASCII(s string) bool {
+// isPrintableASCII returns true if all bytes in s are printable 7-bit US-ASCII (0x20..0x7E) or tab.
+func isPrintableASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] > 127 {
+		c := s[i]
+		if (c < 0x20 && c != '\t') || c > 0x7E {
 			return false
 		}
 	}

@@ -117,3 +117,49 @@ func TestBuildMIMEMessage_SinglePartQuotedPrintable(t *testing.T) {
 		t.Errorf("expected quoted-printable representation =C3=A9 in payload:\n%s", content)
 	}
 }
+
+func TestBuildMIMEMessage_HardeningAndFromEscaping(t *testing.T) {
+	d := &Dispatcher{cfg: &config.Config{Domain: "example.com"}}
+	msg := &buffer.Message{
+		ID:       "msg_safe_1",
+		From:     "sender@example.com",
+		FromName: `Ops \ "Team"` + "\r\nX-Evil: 1",
+		To:       []string{"alice@example.com"},
+		Subject:  "Clean\r\nBcc: leak@evil.com",
+		Text:     "Hello",
+		Headers: map[string]string{
+			"from":         "spoof@evil.com",
+			"bcc":          "leak@evil.com",
+			"content-type": "text/evil",
+			"x-custom":     "ok\r\nX-Injected: bad",
+		},
+	}
+
+	raw, err := d.buildMIMEMessage(msg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	content := string(raw)
+	if strings.Contains(content, "spoof@evil.com") || strings.Contains(content, "\r\nBcc:") || strings.Contains(content, "\r\nX-Injected:") || strings.Contains(content, "\r\nX-Evil:") {
+		t.Fatalf("header injection or protected header spoofing leaked into MIME output:\n%s", content)
+	}
+	if !strings.Contains(content, "X-Custom: okX-Injected: bad\r\n") {
+		t.Fatalf("expected sanitized canonical X-Custom header, got:\n%s", content)
+	}
+	// Backslash + quotes in FromName must be RFC 5322 escaped by net/mail.Address
+	if !strings.Contains(content, `From: "Ops \\ \"Team\"X-Evil: 1" <sender@example.com>`) {
+		t.Fatalf("expected properly escaped From display name, got:\n%s", content)
+	}
+}
+
+func TestDeduplicateRecipients(t *testing.T) {
+	got := deduplicateRecipients(
+		[]string{"Alice@Example.com", "bob@example.com"},
+		[]string{"alice@example.com", "carol@example.com"},
+		[]string{"BOB@example.com", " "},
+	)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 unique recipients, got %v", got)
+	}
+}
