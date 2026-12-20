@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -442,5 +443,79 @@ func TestServer_SendScheduled_Validation(t *testing.T) {
 	srv.mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("Expected 422 for delay beyond horizon, got %d", rec.Code)
+	}
+}
+
+func TestServer_ReadyzDaemonProbesAndDraining(t *testing.T) {
+	// Mock Postfix :587 emitting a 220 banner
+	smtpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen smtp: %v", err)
+	}
+	defer smtpLn.Close()
+	go func() {
+		for {
+			c, err := smtpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("220 mock-postfix ESMTP\r\n"))
+				buf := make([]byte, 32)
+				_, _ = conn.Read(buf)
+			}(c)
+		}
+	}()
+
+	// Mock OpenDKIM :8891 listener
+	dkimLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen dkim: %v", err)
+	}
+	defer dkimLn.Close()
+	go func() {
+		for {
+			c, err := dkimLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	buf := buffer.NewMemoryBuffer(10)
+	defer buf.Close()
+	srv := NewServer(&config.Config{
+		Domain:             "example.com",
+		PortHTTP:           8080,
+		APIKey:             "tok",
+		SubmissionHost:     smtpLn.Addr().String(),
+		OpenDKIMAddr:       dkimLn.Addr().String(),
+		ReadyzCheckDaemons: true,
+	}, buf)
+
+	// 1. Both daemons healthy -> 200
+	rec := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when Postfix and OpenDKIM are healthy, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. OpenDKIM down -> 503
+	_ = dkimLn.Close()
+	rec2 := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when OpenDKIM is down, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. Draining via Shutdown -> 503 even if daemon check disabled
+	srv.cfg.ReadyzCheckDaemons = false
+	_ = srv.Shutdown(context.Background())
+	rec3 := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec3.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while draining, got %d (%s)", rec3.Code, rec3.Body.String())
 	}
 }

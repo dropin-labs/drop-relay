@@ -26,7 +26,15 @@ type Config struct {
 	SMTPPass string `yaml:"smtp_pass"`
 
 	// Submission Target for local relay dispatcher
-	SubmissionHost string `yaml:"submission_host"`
+	SubmissionHost           string        `yaml:"submission_host"`
+	SubmissionTLSInsecure    bool          `yaml:"submission_tls_insecure"`
+	SubmissionTLSInsecureSet bool          `yaml:"-"`
+	DispatcherConcurrency    int           `yaml:"dispatcher_concurrency"`
+	SMTPTimeout              time.Duration `yaml:"smtp_timeout"`
+
+	// Readiness Daemon Checks (Postfix / OpenDKIM)
+	OpenDKIMAddr       string `yaml:"opendkim_addr"`
+	ReadyzCheckDaemons bool   `yaml:"readyz_check_daemons"`
 
 	// Cryptography (DKIM)
 	DKIMSelector string `yaml:"dkim_selector"`
@@ -72,9 +80,13 @@ func Load(configPath string) (*Config, error) {
 		PortHTTP:             8080,
 		APIKey:               "",
 		AllowInsecureNoAuth:  false,
-		SMTPUser:             "relay_user",
-		SMTPPass:             "",
-		SubmissionHost:       "127.0.0.1:587",
+		SMTPUser:              "relay_user",
+		SMTPPass:              "",
+		SubmissionHost:        "127.0.0.1:587",
+		DispatcherConcurrency: 6,
+		SMTPTimeout:           30 * time.Second,
+		OpenDKIMAddr:          "127.0.0.1:8891",
+		ReadyzCheckDaemons:    false,
 		DKIMSelector:         "relay",
 		DKIMKeyPath:          "/etc/opendkim/keys/relay.private",
 		InboundWebhookURL:    "",
@@ -140,6 +152,30 @@ func Load(configPath string) (*Config, error) {
 	}
 	if v := os.Getenv("SUBMISSION_HOST"); v != "" {
 		cfg.SubmissionHost = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("SUBMISSION_TLS_INSECURE"); v != "" {
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			cfg.SubmissionTLSInsecure = b
+			cfg.SubmissionTLSInsecureSet = true
+		}
+	}
+	if v := os.Getenv("DISPATCHER_CONCURRENCY"); v != "" {
+		if c, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && c > 0 {
+			cfg.DispatcherConcurrency = c
+		}
+	}
+	if v := os.Getenv("SMTP_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d > 0 {
+			cfg.SMTPTimeout = d
+		}
+	}
+	if v := os.Getenv("OPENDKIM_ADDR"); v != "" {
+		cfg.OpenDKIMAddr = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("READYZ_CHECK_DAEMONS"); v != "" {
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			cfg.ReadyzCheckDaemons = b
+		}
 	}
 
 	if v := os.Getenv("DKIM_SELECTOR"); v != "" {

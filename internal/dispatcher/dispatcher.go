@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"log"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
@@ -22,28 +24,66 @@ import (
 	"github.com/dropin-labs/drop-relay/internal/metrics"
 )
 
+const (
+	defaultDispatcherConcurrency = 6
+	defaultSMTPTimeout           = 30 * time.Second
+	defaultSessionMaxLife        = 5 * time.Minute
+	defaultSessionIdleTTL        = 30 * time.Second
+	defaultSessionMaxMsgs        = 100
+	defaultSessionNoopAfter      = 10 * time.Second
+)
+
+// smtpSession holds a single worker's reusable SMTP connection and underlying net.Conn
+// so strict per-transaction deadlines remain enforceable across STARTTLS upgrades.
+type smtpSession struct {
+	client    *smtp.Client
+	rawConn   net.Conn
+	createdAt time.Time
+	lastUsed  time.Time
+	msgCount  int
+}
+
 // Dispatcher processes spooled messages from the buffer and delivers them to the submission port.
 type Dispatcher struct {
-	cfg         *config.Config
-	buffer      buffer.Buffer
-	concurrency int
-	wg          sync.WaitGroup
-	ctx         context.Context
-	cancel      context.CancelFunc
+	cfg              *config.Config
+	buffer           buffer.Buffer
+	concurrency      int
+	smtpTimeout      time.Duration
+	sessionMaxLife   time.Duration
+	sessionIdleTTL   time.Duration
+	sessionMaxMsgs   int
+	sessionNoopAfter time.Duration
+
+	wg     sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // NewDispatcher initializes the background delivery worker pool.
 func NewDispatcher(cfg *config.Config, buf buffer.Buffer, concurrency int) *Dispatcher {
 	if concurrency <= 0 {
-		concurrency = 5
+		if cfg != nil && cfg.DispatcherConcurrency > 0 {
+			concurrency = cfg.DispatcherConcurrency
+		} else {
+			concurrency = defaultDispatcherConcurrency
+		}
+	}
+	timeout := defaultSMTPTimeout
+	if cfg != nil && cfg.SMTPTimeout > 0 {
+		timeout = cfg.SMTPTimeout
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Dispatcher{
-		cfg:         cfg,
-		buffer:      buf,
-		concurrency: concurrency,
-		ctx:         ctx,
-		cancel:      cancel,
+		cfg:              cfg,
+		buffer:           buf,
+		concurrency:      concurrency,
+		smtpTimeout:      timeout,
+		sessionMaxLife:   defaultSessionMaxLife,
+		sessionIdleTTL:   defaultSessionIdleTTL,
+		sessionMaxMsgs:   defaultSessionMaxMsgs,
+		sessionNoopAfter: defaultSessionNoopAfter,
+		ctx:              ctx,
+		cancel:           cancel,
 	}
 }
 
@@ -55,9 +95,8 @@ func (d *Dispatcher) Start() {
 	}
 }
 
-// Stop signals workers to finish processing and waits for current in-flight dispatches to complete.
-func (d *Dispatcher) Stop(timeout time.Duration) {
-	d.cancel()
+// Wait blocks until all workers exit or the timeout expires.
+func (d *Dispatcher) Wait(timeout time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
@@ -66,12 +105,25 @@ func (d *Dispatcher) Stop(timeout time.Duration) {
 
 	select {
 	case <-done:
+		return true
 	case <-time.After(timeout):
+		return false
 	}
+}
+
+// Stop signals workers to stop dequeuing and waits up to timeout for active dispatches to finish.
+func (d *Dispatcher) Stop(timeout time.Duration) {
+	d.cancel()
+	d.Wait(timeout)
 }
 
 func (d *Dispatcher) worker(_ int) {
 	defer d.wg.Done()
+
+	var sess *smtpSession
+	defer func() {
+		d.closeSession(sess)
+	}()
 
 	for {
 		select {
@@ -82,10 +134,19 @@ func (d *Dispatcher) worker(_ int) {
 
 		msg, err := d.buffer.Dequeue(d.ctx)
 		if err != nil {
-			if d.ctx.Err() != nil || err == buffer.ErrBufferClosed {
+			if d.ctx.Err() != nil || errors.Is(err, buffer.ErrBufferClosed) {
 				return
 			}
-			time.Sleep(50 * time.Millisecond)
+			// Idle or transient dequeue error: avoid holding stale connections indefinitely
+			if sess != nil && time.Since(sess.lastUsed) >= d.sessionIdleTTL {
+				d.closeSession(sess)
+				sess = nil
+			}
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
 			continue
 		}
 
@@ -104,89 +165,221 @@ func (d *Dispatcher) worker(_ int) {
 				case <-time.After(delay):
 				}
 			} else if delay > 200*time.Millisecond {
-				// Return to buffer via Nack or wait if shutting down without deleting spool file.
 				_ = d.buffer.Nack(context.Background(), msg.ID, fmt.Errorf("scheduled delivery not yet due (%s remaining)", delay))
 				continue
 			}
 		}
 
 		start := time.Now()
-		err = d.deliverMessage(msg)
-		duration := time.Since(start).Seconds()
-		metrics.DeliveryDuration.Observe(duration)
+		var deliverErr error
+		sess, deliverErr = d.deliverWithSession(sess, msg)
+		duration := time.Since(start)
+		metrics.DeliveryDuration.Observe(duration.Seconds())
 
-		if err != nil {
-			metrics.DeliveryFailuresTotal.WithLabelValues("smtp_error").Inc()
-			_ = d.buffer.Nack(context.Background(), msg.ID, err)
+		if deliverErr != nil {
+			code, permanent := classifySMTPError(deliverErr)
+			reason := "smtp_transient"
+			nackErr := deliverErr
+			if permanent {
+				reason = "smtp_permanent"
+				nackErr = buffer.MarkPermanent(deliverErr)
+			}
+			metrics.DeliveryFailuresTotal.WithLabelValues(reason).Inc()
+			log.Printf("[ERROR] SMTP delivery failed: msg_id=%s attempt=%d permanent=%t smtp_code=%d latency_ms=%d err=%v",
+				msg.ID, msg.Attempts+1, permanent, code, duration.Milliseconds(), deliverErr)
+
+			if err := d.buffer.Nack(context.Background(), msg.ID, nackErr); err != nil && !errors.Is(err, buffer.ErrPermanent) {
+				log.Printf("[WARN] Buffer Nack returned error for msg_id=%s: %v", msg.ID, err)
+			}
 		} else {
 			metrics.DeliveredTotal.WithLabelValues("sent").Inc()
-			_ = d.buffer.Ack(context.Background(), msg.ID)
+			if err := d.buffer.Ack(context.Background(), msg.ID); err != nil {
+				log.Printf("[WARN] Buffer Ack returned error for msg_id=%s: %v", msg.ID, err)
+			}
 		}
 	}
 }
 
-func (d *Dispatcher) deliverMessage(msg *buffer.Message) error {
+func (d *Dispatcher) deliverWithSession(sess *smtpSession, msg *buffer.Message) (*smtpSession, error) {
 	rawBytes := msg.Raw
 	if len(rawBytes) == 0 {
 		var err error
 		rawBytes, err = d.buildMIMEMessage(msg)
 		if err != nil {
-			return fmt.Errorf("failed to build MIME payload: %w", err)
+			return sess, buffer.MarkPermanent(fmt.Errorf("failed to build MIME payload: %w", err))
 		}
 	}
 
+	reused := false
+	if sess != nil {
+		if d.isSessionReusable(sess) {
+			reused = true
+		} else {
+			d.closeSession(sess)
+			sess = nil
+		}
+	}
+
+	if sess == nil {
+		var err error
+		sess, err = d.dialSession()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	err := d.sendOnSession(sess, msg, rawBytes)
+	if err == nil {
+		return sess, nil
+	}
+
+	// Always destroy a session after any transaction error so dirty SMTP state is never reused.
+	d.closeSession(sess)
+	sess = nil
+
+	// If a reused idle session died (e.g., server closed idle worker) and this is NOT an SMTP
+	// protocol rejection, transparently retry once on a fresh connection.
+	if reused && !isSMTPProtocolError(err) && d.ctx.Err() == nil {
+		freshSess, dialErr := d.dialSession()
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		if retryErr := d.sendOnSession(freshSess, msg, rawBytes); retryErr != nil {
+			d.closeSession(freshSess)
+			return nil, retryErr
+		}
+		return freshSess, nil
+	}
+
+	return nil, err
+}
+
+func (d *Dispatcher) isSessionReusable(sess *smtpSession) bool {
+	if sess == nil || sess.client == nil || sess.rawConn == nil {
+		return false
+	}
+	now := time.Now()
+	if sess.msgCount >= d.sessionMaxMsgs {
+		return false
+	}
+	if now.Sub(sess.createdAt) >= d.sessionMaxLife {
+		return false
+	}
+	if now.Sub(sess.lastUsed) >= d.sessionIdleTTL {
+		return false
+	}
+	if now.Sub(sess.lastUsed) >= d.sessionNoopAfter {
+		probeTimeout := 5 * time.Second
+		if d.smtpTimeout < probeTimeout {
+			probeTimeout = d.smtpTimeout
+		}
+		_ = sess.rawConn.SetDeadline(now.Add(probeTimeout))
+		err := sess.client.Noop()
+		_ = sess.rawConn.SetDeadline(time.Time{})
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Dispatcher) dialSession() (*smtpSession, error) {
 	host, _, err := net.SplitHostPort(d.cfg.SubmissionHost)
 	if err != nil {
 		host = d.cfg.SubmissionHost
 	}
 
-	// Connect to local Postfix Submission Port (:587)
-	conn, err := net.DialTimeout("tcp", d.cfg.SubmissionHost, 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("failed to connect to submission host %s: %w", d.cfg.SubmissionHost, err)
-	}
-	defer conn.Close()
+	txCtx, txCancel := context.WithTimeout(d.ctx, d.smtpTimeout)
+	defer txCancel()
 
-	client, err := smtp.NewClient(conn, host)
+	dialer := &net.Dialer{Timeout: d.smtpTimeout}
+	rawConn, err := dialer.DialContext(txCtx, "tcp", d.cfg.SubmissionHost)
 	if err != nil {
-		return fmt.Errorf("failed to create SMTP client: %w", err)
+		return nil, fmt.Errorf("failed to connect to submission host %s: %w", d.cfg.SubmissionHost, err)
 	}
-	defer client.Quit()
+
+	deadline := time.Now().Add(d.smtpTimeout)
+	_ = rawConn.SetDeadline(deadline)
+
+	// Abort hung handshake immediately if dispatcher context is cancelled.
+	stopCancel := context.AfterFunc(d.ctx, func() {
+		_ = rawConn.SetDeadline(time.Now())
+		_ = rawConn.Close()
+	})
+	defer stopCancel()
+
+	client, err := smtp.NewClient(rawConn, host)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("failed to create SMTP client: %w", err)
+	}
+
+	heloHost := strings.TrimSpace(d.cfg.Hostname)
+	if heloHost == "" {
+		heloHost = "localhost"
+	}
+	if err := client.Hello(heloHost); err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("EHLO %s rejected: %w", heloHost, err)
+	}
 
 	// Opportunistic or Enforced STARTTLS
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		tlsConfig := &tls.Config{
 			ServerName:         host,
-			InsecureSkipVerify: true, // Internal container hop
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: d.shouldSkipTLSVerify(host),
 		}
 		if err = client.StartTLS(tlsConfig); err != nil {
-			return fmt.Errorf("failed STARTTLS negotiation: %w", err)
+			_ = rawConn.Close()
+			return nil, fmt.Errorf("failed STARTTLS negotiation: %w", err)
 		}
 	}
 
-	// Cyrus SASL Authentication if enabled
+	// Cyrus SASL Authentication if configured and advertised
 	if d.cfg.SMTPUser != "" && d.cfg.SMTPPass != "" {
-		auth := smtp.PlainAuth("", d.cfg.SMTPUser, d.cfg.SMTPPass, host)
 		if ok, _ := client.Extension("AUTH"); ok {
+			auth := smtp.PlainAuth("", d.cfg.SMTPUser, d.cfg.SMTPPass, host)
 			if err = client.Auth(auth); err != nil {
-				return fmt.Errorf("SASL authentication rejected for %s: %w", d.cfg.SMTPUser, err)
+				_ = rawConn.Close()
+				return nil, fmt.Errorf("SASL authentication rejected for %s: %w", d.cfg.SMTPUser, err)
 			}
 		}
 	}
 
-	if err = client.Mail(msg.From); err != nil {
+	_ = rawConn.SetDeadline(time.Time{})
+	now := time.Now()
+	return &smtpSession{
+		client:    client,
+		rawConn:   rawConn,
+		createdAt: now,
+		lastUsed:  now,
+		msgCount:  0,
+	}, nil
+}
+
+func (d *Dispatcher) sendOnSession(sess *smtpSession, msg *buffer.Message, rawBytes []byte) error {
+	_ = sess.rawConn.SetDeadline(time.Now().Add(d.smtpTimeout))
+
+	// Unblock hung network I/O promptly on dispatcher shutdown.
+	stopCancel := context.AfterFunc(d.ctx, func() {
+		_ = sess.rawConn.SetDeadline(time.Now())
+		_ = sess.rawConn.Close()
+	})
+	defer stopCancel()
+
+	if err := sess.client.Mail(msg.From); err != nil {
 		return fmt.Errorf("MAIL FROM <%s> rejected: %w", msg.From, err)
 	}
 
 	allRecipients := deduplicateRecipients(msg.To, msg.Cc, msg.Bcc)
-
 	for _, rcpt := range allRecipients {
-		if err = client.Rcpt(rcpt); err != nil {
+		if err := sess.client.Rcpt(rcpt); err != nil {
 			return fmt.Errorf("RCPT TO <%s> rejected: %w", rcpt, err)
 		}
 	}
 
-	w, err := client.Data()
+	w, err := sess.client.Data()
 	if err != nil {
 		return fmt.Errorf("DATA command rejected: %w", err)
 	}
@@ -196,7 +389,68 @@ func (d *Dispatcher) deliverMessage(msg *buffer.Message) error {
 		return fmt.Errorf("failed writing message payload: %w", err)
 	}
 
-	return w.Close()
+	if err = w.Close(); err != nil {
+		return fmt.Errorf("DATA finalization rejected: %w", err)
+	}
+
+	_ = sess.rawConn.SetDeadline(time.Time{})
+	sess.msgCount++
+	sess.lastUsed = time.Now()
+	return nil
+}
+
+func (d *Dispatcher) closeSession(sess *smtpSession) {
+	if sess == nil {
+		return
+	}
+	if sess.rawConn != nil {
+		// Short deadline prevents Quit() from hanging on half-open sockets.
+		_ = sess.rawConn.SetDeadline(time.Now().Add(2 * time.Second))
+	}
+	if sess.client != nil {
+		_ = sess.client.Quit()
+	}
+	if sess.rawConn != nil {
+		_ = sess.rawConn.Close()
+	}
+}
+
+func (d *Dispatcher) shouldSkipTLSVerify(host string) bool {
+	if d.cfg != nil && d.cfg.SubmissionTLSInsecureSet {
+		return d.cfg.SubmissionTLSInsecure
+	}
+	return isLoopbackHost(host)
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func isSMTPProtocolError(err error) bool {
+	var tpErr *textproto.Error
+	return errors.As(err, &tpErr)
+}
+
+// classifySMTPError extracts SMTP response code and classifies 5xx responses as permanent.
+func classifySMTPError(err error) (code int, permanent bool) {
+	if buffer.IsPermanent(err) {
+		return 0, true
+	}
+	var tpErr *textproto.Error
+	if errors.As(err, &tpErr) {
+		if tpErr.Code >= 500 && tpErr.Code <= 599 {
+			return tpErr.Code, true
+		}
+		return tpErr.Code, false
+	}
+	return 0, false
 }
 
 func (d *Dispatcher) buildMIMEMessage(msg *buffer.Message) ([]byte, error) {

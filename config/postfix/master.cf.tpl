@@ -26,6 +26,8 @@ submission inet n       -       n       -       -       smtpd
   -o smtpd_recipient_restrictions=reject_non_fqdn_recipient,permit_sasl_authenticated,reject
   -o smtpd_client_connection_rate_limit=${SUBMISSION_CONN_RATE_LIMIT}
   -o smtpd_client_message_rate_limit=${SUBMISSION_MSG_RATE_LIMIT}
+  -o cleanup_service_name=subcleanup
+  -o milter_default_action=tempfail
   -o milter_macro_daemon_name=ORIGINATING
 
 # Inbound Webhook Pipe Transport
@@ -35,6 +37,8 @@ relay-ingest unix -     n       n       -       10      pipe
 # Core queue & delivery subsystems
 pickup    unix  n       -       n       60      1       pickup
 cleanup   unix  n       -       n       -       0       cleanup
+subcleanup unix n       -       n       -       0       cleanup
+  -o header_checks=pcre:/etc/postfix/header_checks.pcre
 qmgr      unix  n       -       n       300     1       qmgr
 tlsmgr    unix  -       -       n       1000?   1       tlsmgr
 rewrite   unix  -       -       n       -       -       trivial-rewrite

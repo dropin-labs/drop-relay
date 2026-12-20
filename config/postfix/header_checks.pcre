@@ -1,13 +1,15 @@
 # ==============================================================================
-# DROP-RELAY — HEADER SANITIZATION & PRIVACY FILTER
+# DROP-RELAY — SUBMISSION-ONLY HEADER SANITIZATION & PRIVACY FILTER
 # ==============================================================================
-# PCRE rules evaluated by Postfix cleanup(8) to scrub internal infrastructure
-# topology, container addresses, and client fingerprints before external hop.
+# Applied exclusively to authenticated submission (:587) via the subcleanup
+# service in master.cf. Inbound Port 25 mail bypasses these rules so external
+# DKIM signatures and raw .eml envelopes remain intact.
 
-# Strip internal overlay network Received headers (RFC 1918 + loopbacks + docker networks)
-/^\s*Received:.*(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|127\.0\.0\.1|localhost|docker|relay)/ IGNORE
+# Sanitize internal submission Received headers using REPLACE (never IGNORE on
+# Postfix's own Received header when mail-signing milters are active; see MILTER_README).
+/^\s*Received:.*((?<![0-9.])10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![0-9.])|(?<![0-9.])172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?![0-9.])|(?<![0-9.])192\.168\.\d{1,3}\.\d{1,3}(?![0-9.])|(?<![0-9.])127\.0\.0\.1(?![0-9.])|\[::1\]|\blocalhost\b)/ REPLACE Received: from authenticated-client (localhost [127.0.0.1])
 
-# Strip client fingerprints and user agent metadata
+# Strip client fingerprints and user agent metadata on outbound submission
 /^\s*User-Agent:/ IGNORE
 /^\s*X-Mailer:/ IGNORE
 /^\s*X-Originating-IP:/ IGNORE

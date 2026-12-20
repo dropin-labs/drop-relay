@@ -143,23 +143,52 @@ mkdir -p "$RUNTIME_KEYS_DIR" /etc/opendkim
 chmod 700 "$RUNTIME_KEYS_DIR"
 chown -R opendkim:opendkim /var/run/opendkim
 
-# Initialize tables
+# Initialize tables (keep TrustedHosts strictly loopback by default so RFC 1918
+# bridge containers cannot forge & DKIM-sign spoofed internal mail on Port 25;
+# SASL-authenticated :587 clients are signed automatically via milter auth macros).
 true > /etc/opendkim/KeyTable
 true > /etc/opendkim/SigningTable
 cat > /etc/opendkim/TrustedHosts <<EOF
 127.0.0.1
 ::1
 localhost
-10.0.0.0/8
-172.16.0.0/12
-192.168.0.0/16
-${RELAY_DOMAIN}
-*.${RELAY_DOMAIN}
 EOF
 
-# Multi-tenant scanner: inspect both /etc/opendkim/keys and /etc/relay/dkim
-# Keys are safely copied to the internal runtime directory so ownership (opendkim:opendkim)
-# and permissions (0400) are enforced without modifying read-only host mounts (:ro).
+if [[ -n "${OPENDKIM_EXTRA_TRUSTED_HOSTS:-}" ]]; then
+    for EXTRA_HOST in ${OPENDKIM_EXTRA_TRUSTED_HOSTS//,/ }; do
+        [[ -n "$EXTRA_HOST" ]] && echo "$EXTRA_HOST" >> /etc/opendkim/TrustedHosts
+    done
+fi
+
+# Unambiguous multi-tenant DKIM key filename parser:
+#   1. <selector>._domainkey.<domain>.private  -> selector=<selector>, domain=<domain>
+#   2. <domain>--<selector>.private            -> domain=<domain>, selector=<selector>
+#   3. <domain>.private (contains '.')         -> domain=<domain>, selector=$DKIM_SELECTOR
+#      (safely handles multi-level TLDs like example.co.uk and subdomains like app.example.rw)
+#   4. <selector>.private (no '.')             -> selector=<selector>, domain=$RELAY_DOMAIN
+parse_dkim_key_filename() {
+    local fname="$1"
+    local default_sel="$2"
+    local default_dom="$3"
+
+    if [[ "$fname" == *"._domainkey."* ]]; then
+        CUR_SEL="${fname%%._domainkey.*}"
+        CUR_DOM="${fname#*._domainkey.}"
+    elif [[ "$fname" == *"--"* ]]; then
+        CUR_DOM="${fname%%--*}"
+        CUR_SEL="${fname#*--}"
+    elif [[ "$fname" == *"."* ]]; then
+        CUR_SEL="$default_sel"
+        CUR_DOM="$fname"
+    else
+        CUR_SEL="$fname"
+        CUR_DOM="$default_dom"
+    fi
+}
+
+# Multi-tenant scanner: inspect both /etc/opendkim/keys and /etc/relay/dkim.
+# Keys are staged into the internal runtime directory so ownership (opendkim:opendkim)
+# and permissions (0400) are enforced without modifying mounted host directories.
 REGISTERED_DOMAINS=""
 for KEY_PATH in /etc/opendkim/keys/*.private /etc/relay/dkim/*.private; do
     [[ -f "$KEY_PATH" ]] || continue
@@ -167,21 +196,14 @@ for KEY_PATH in /etc/opendkim/keys/*.private /etc/relay/dkim/*.private; do
     FILENAME=$(basename "$KEY_PATH" .private)
     CUR_SEL="$DKIM_SELECTOR"
     CUR_DOM="$RELAY_DOMAIN"
+    parse_dkim_key_filename "$FILENAME" "$DKIM_SELECTOR" "$RELAY_DOMAIN"
 
-    if [[ "$FILENAME" == *"."* ]]; then
-        # Format: selector.domain.com.private or domain.com.private
-        DOT_COUNT=$(echo "$FILENAME" | tr -cd '.' | wc -c)
-        if [[ "$DOT_COUNT" -gt 1 ]] && [[ "$FILENAME" != "mail."* ]] && [[ "$FILENAME" != "www."* ]]; then
-            CUR_SEL=$(echo "$FILENAME" | cut -d'.' -f1)
-            CUR_DOM=$(echo "$FILENAME" | cut -d'.' -f2-)
-        else
-            CUR_DOM="$FILENAME"
-        fi
-    elif [[ "$FILENAME" != "$DKIM_SELECTOR" ]]; then
-        CUR_DOM="$FILENAME"
+    if [[ -z "$CUR_SEL" || -z "$CUR_DOM" ]]; then
+        echo "[WARN] Skipping malformed DKIM key filename: ${KEY_PATH}"
+        continue
     fi
 
-    RUNTIME_KEY="$RUNTIME_KEYS_DIR/${FILENAME}.private"
+    RUNTIME_KEY="$RUNTIME_KEYS_DIR/${CUR_SEL}._domainkey.${CUR_DOM}.private"
     cp "$KEY_PATH" "$RUNTIME_KEY"
     chown opendkim:opendkim "$RUNTIME_KEY"
     chmod 400 "$RUNTIME_KEY"
@@ -191,14 +213,11 @@ for KEY_PATH in /etc/opendkim/keys/*.private /etc/relay/dkim/*.private; do
     echo "*@${CUR_DOM} ${RECORD_TAG}" >> /etc/opendkim/SigningTable
     echo "*@*.${CUR_DOM} ${RECORD_TAG}" >> /etc/opendkim/SigningTable
 
-    echo "${CUR_DOM}" >> /etc/opendkim/TrustedHosts
-    echo "*.${CUR_DOM}" >> /etc/opendkim/TrustedHosts
-
     REGISTERED_DOMAINS="${REGISTERED_DOMAINS} ${CUR_DOM}(${CUR_SEL})"
 done
 
 # If no keys were found in mounted paths, generate ephemeral fallback key
-PRIMARY_RUNTIME_KEY="$RUNTIME_KEYS_DIR/${DKIM_SELECTOR}.private"
+PRIMARY_RUNTIME_KEY="$RUNTIME_KEYS_DIR/${DKIM_SELECTOR}._domainkey.${RELAY_DOMAIN}.private"
 if [[ -z "$REGISTERED_DOMAINS" ]]; then
     echo "[INFO] DKIM private key not found for ${RELAY_DOMAIN}. Generating 2048-bit RSA key..."
     /usr/local/bin/relay generate-dkim -domain "$RELAY_DOMAIN" -selector "$DKIM_SELECTOR" -out "$PRIMARY_RUNTIME_KEY"
@@ -215,22 +234,18 @@ fi
 
 echo "[INFO] OpenDKIM signing registered domains:${REGISTERED_DOMAINS}"
 
-# Enforce secure directory and file permissions without stripping directory traversal (+x)
-find /etc/opendkim /etc/relay/dkim -type d -exec chmod 750 {} + 2>/dev/null || true
-find /etc/opendkim -maxdepth 1 -type f -exec chmod 640 {} + 2>/dev/null || true
-find /etc/opendkim/keys /etc/relay/dkim -type f -name "*.private" -exec chmod 400 {} + 2>/dev/null || true
-chown -R opendkim:opendkim /var/run/opendkim /etc/opendkim /etc/relay/dkim 2>/dev/null || true
-
-# Enforce secure permissions on generated tables
+# Enforce secure permissions ONLY on container-owned runtime & table files
+# (never chmod/chown mounted host key directories /etc/opendkim/keys or /etc/relay/dkim).
+chown -R opendkim:opendkim /var/run/opendkim
 chown opendkim:opendkim /etc/opendkim/KeyTable /etc/opendkim/SigningTable /etc/opendkim/TrustedHosts /etc/opendkim/opendkim.conf
 chmod 640 /etc/opendkim/KeyTable /etc/opendkim/SigningTable /etc/opendkim/TrustedHosts /etc/opendkim/opendkim.conf
 
-# ── 6. Inbound Webhook Configuration ──────────────────────────────────────────
+# ── 6. Inbound Webhook Configuration (shell-safe quoting) ─────────────────────
 mkdir -p /etc/drop-relay
-cat > /etc/drop-relay/inbound.env <<EOF
-INBOUND_WEBHOOK_URL="${INBOUND_WEBHOOK_URL:-}"
-RELAY_INTEGRITY_SECRET="${RELAY_INTEGRITY_SECRET}"
-EOF
+{
+    printf 'INBOUND_WEBHOOK_URL=%q\n' "${INBOUND_WEBHOOK_URL:-}"
+    printf 'RELAY_INTEGRITY_SECRET=%q\n' "${RELAY_INTEGRITY_SECRET}"
+} > /etc/drop-relay/inbound.env
 chown root:nobody /etc/drop-relay/inbound.env
 chmod 640 /etc/drop-relay/inbound.env
 
@@ -297,7 +312,7 @@ chmod 750 /usr/local/bin/mail-ingest.sh
 
 # ── 8. Process Supervision ────────────────────────────────────────────────────
 echo "[INFO] Starting OpenDKIM daemon..."
-opendkim -x /etc/opendkim/opendkim.conf
+opendkim -x /etc/opendkim/opendkim.conf -P /var/run/opendkim/opendkim.pid
 
 echo "[INFO] Starting Postfix MTA master..."
 postfix start
@@ -306,22 +321,57 @@ echo "[INFO] Starting drop-relay Ingestion & Buffer Daemon..."
 /usr/local/bin/relay &
 RELAY_PID=$!
 
-# POSIX Signal Trap for Graceful Shutdown
+SHUTTING_DOWN=0
+SLEEP_PID=""
+
+# POSIX Signal Trap & Supervised Shutdown Handler
 shutdown_handler() {
+    local exit_code="${1:-0}"
+    if [[ "$SHUTTING_DOWN" -eq 1 ]]; then
+        return
+    fi
+    SHUTTING_DOWN=1
+
+    if [[ -n "$SLEEP_PID" ]] && kill -0 "$SLEEP_PID" 2>/dev/null; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+
     echo ""
-    echo "[INFO] Received termination signal. Initiating graceful shutdown..."
-    if kill -0 "$RELAY_PID" 2>/dev/null; then
-        kill -TERM "$RELAY_PID"
+    echo "[INFO] Initiating graceful shutdown (exit_code=${exit_code})..."
+    if [[ -n "${RELAY_PID:-}" ]] && kill -0 "$RELAY_PID" 2>/dev/null; then
+        kill -TERM "$RELAY_PID" 2>/dev/null || true
         wait "$RELAY_PID" 2>/dev/null || true
     fi
     postfix stop 2>/dev/null || true
+    if [[ -f /var/run/opendkim/opendkim.pid ]]; then
+        kill -TERM "$(cat /var/run/opendkim/opendkim.pid)" 2>/dev/null || true
+    fi
     pkill -TERM opendkim 2>/dev/null || true
     pkill -TERM syslogd 2>/dev/null || true
     echo "[INFO] All services stopped cleanly."
-    exit 0
+    exit "$exit_code"
 }
 
-trap shutdown_handler SIGTERM SIGINT
+trap 'shutdown_handler 0' SIGTERM SIGINT
 
-# Keep entrypoint alive supervising background relay process
-wait "$RELAY_PID"
+# Supervise all critical daemons (relay, Postfix master via fcntl-locked `postfix status`, and OpenDKIM).
+# If any critical service dies unexpectedly, cleanly stop survivors and exit non-zero so the container restarts.
+while true; do
+    if ! kill -0 "$RELAY_PID" 2>/dev/null; then
+        wait "$RELAY_PID" 2>/dev/null || true
+        echo "[FATAL] drop-relay Go daemon exited unexpectedly. Stopping container services..."
+        shutdown_handler 1
+    fi
+    if ! postfix status >/dev/null 2>&1; then
+        echo "[FATAL] Postfix master daemon is not running. Stopping container services..."
+        shutdown_handler 1
+    fi
+    if ! pidof opendkim >/dev/null 2>&1; then
+        echo "[FATAL] OpenDKIM daemon is not running. Stopping container services..."
+        shutdown_handler 1
+    fi
+    sleep 2 &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
+done

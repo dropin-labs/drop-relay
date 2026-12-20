@@ -1,6 +1,8 @@
 package http
 
 import (
+	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -8,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/textproto"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dropin-labs/drop-relay/internal/buffer"
@@ -38,10 +42,11 @@ var protectedHeaders = map[string]struct{}{
 
 // Server implements the HTTP ingestion and observability API.
 type Server struct {
-	cfg    *config.Config
-	buffer buffer.Buffer
-	mux    *http.ServeMux
-	server *http.Server
+	cfg      *config.Config
+	buffer   buffer.Buffer
+	mux      *http.ServeMux
+	server   *http.Server
+	draining atomic.Bool
 }
 
 // SendRequest represents the payload for POST /v1/send.
@@ -104,9 +109,16 @@ func (s *Server) ListenAndServe() error {
 	return s.server.ListenAndServe()
 }
 
-// Close closes the HTTP server.
+// Close immediately closes the HTTP server.
 func (s *Server) Close() error {
+	s.draining.Store(true)
 	return s.server.Close()
+}
+
+// Shutdown marks the server as draining and gracefully drains in-flight HTTP requests.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.draining.Store(true)
+	return s.server.Shutdown(ctx)
 }
 
 // authMiddleware enforces fail-closed Bearer token authentication via RELAY_API_KEY.
@@ -356,11 +368,74 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if s.draining.Load() {
+		s.jsonError(w, http.StatusServiceUnavailable, "Relay is shutting down")
+		return
+	}
+
+	if _, err := s.buffer.Depth(r.Context()); err != nil {
+		s.jsonError(w, http.StatusServiceUnavailable, "Spool buffer not ready: "+err.Error())
+		return
+	}
+
+	if s.cfg.ReadyzCheckDaemons {
+		probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+
+		if s.cfg.SubmissionHost != "" {
+			if err := probeSMTPBanner(probeCtx, s.cfg.SubmissionHost); err != nil {
+				s.jsonError(w, http.StatusServiceUnavailable, "Postfix submission not ready: "+err.Error())
+				return
+			}
+		}
+		if s.cfg.OpenDKIMAddr != "" {
+			if err := probeTCP(probeCtx, s.cfg.OpenDKIMAddr); err != nil {
+				s.jsonError(w, http.StatusServiceUnavailable, "OpenDKIM milter not ready: "+err.Error())
+				return
+			}
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"status": "ready",
 	})
+}
+
+// probeSMTPBanner checks SMTP availability cleanly (reads 220 banner and sends QUIT)
+// to avoid noisy "lost connection after CONNECT" log lines in Postfix.
+func probeSMTPBanner(ctx context.Context, addr string) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	br := bufio.NewReader(conn)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("failed reading SMTP banner: %w", err)
+	}
+	if !strings.HasPrefix(line, "220") {
+		return fmt.Errorf("unexpected SMTP banner: %s", strings.TrimSpace(line))
+	}
+	_, _ = conn.Write([]byte("QUIT\r\n"))
+	return nil
+}
+
+func probeTCP(ctx context.Context, addr string) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
 }
 
 func (s *Server) jsonError(w http.ResponseWriter, code int, message string) {

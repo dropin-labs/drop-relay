@@ -1,10 +1,18 @@
 package dispatcher
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"mime"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dropin-labs/drop-relay/internal/buffer"
 	"github.com/dropin-labs/drop-relay/internal/config"
@@ -161,5 +169,297 @@ func TestDeduplicateRecipients(t *testing.T) {
 	)
 	if len(got) != 3 {
 		t.Fatalf("expected 3 unique recipients, got %v", got)
+	}
+}
+
+type mockSMTPServer struct {
+	ln       net.Listener
+	conns    atomic.Int32
+	msgs     atomic.Int32
+	heloSeen sync.Map
+	mu       sync.Mutex
+	rcptResp func(attempt int) string
+	attempt  int
+	hang     bool
+	wg       sync.WaitGroup
+}
+
+func startMockSMTPServer(t *testing.T, hang bool, rcptResp func(attempt int) string) *mockSMTPServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed listening mock SMTP: %v", err)
+	}
+	s := &mockSMTPServer{
+		ln:       ln,
+		rcptResp: rcptResp,
+		hang:     hang,
+	}
+	s.wg.Add(1)
+	go s.serve()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		s.wg.Wait()
+	})
+	return s
+}
+
+func (s *mockSMTPServer) serve() {
+	defer s.wg.Done()
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.conns.Add(1)
+		s.wg.Add(1)
+		go func(c net.Conn) {
+			defer s.wg.Done()
+			defer c.Close()
+			if s.hang {
+				// Hold socket open without sending banner until closed by client timeout/cancel
+				buf := make([]byte, 16)
+				_, _ = c.Read(buf)
+				return
+			}
+			s.handleConn(c)
+		}(conn)
+	}
+}
+
+func (s *mockSMTPServer) handleConn(c net.Conn) {
+	rw := bufio.NewReadWriter(bufio.NewReader(c), bufio.NewWriter(c))
+	writeLine := func(line string) error {
+		_, err := rw.WriteString(line + "\r\n")
+		if err != nil {
+			return err
+		}
+		return rw.Flush()
+	}
+
+	if err := writeLine("220 mock.local ESMTP ready"); err != nil {
+		return
+	}
+	for {
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			return
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		upper := strings.ToUpper(trimmed)
+		switch {
+		case strings.HasPrefix(upper, "EHLO "):
+			s.heloSeen.Store(strings.TrimSpace(trimmed[5:]), true)
+			_ = writeLine("250-mock.local")
+			_ = writeLine("250 PIPELINING")
+		case strings.HasPrefix(upper, "HELO "):
+			s.heloSeen.Store(strings.TrimSpace(trimmed[5:]), true)
+			_ = writeLine("250 mock.local")
+		case strings.HasPrefix(upper, "NOOP"):
+			_ = writeLine("250 OK")
+		case strings.HasPrefix(upper, "RSET"):
+			_ = writeLine("250 OK")
+		case strings.HasPrefix(upper, "MAIL FROM:"):
+			_ = writeLine("250 OK")
+		case strings.HasPrefix(upper, "RCPT TO:"):
+			s.mu.Lock()
+			s.attempt++
+			att := s.attempt
+			s.mu.Unlock()
+			if s.rcptResp != nil {
+				_ = writeLine(s.rcptResp(att))
+			} else {
+				_ = writeLine("250 OK")
+			}
+		case upper == "DATA":
+			_ = writeLine("354 End data with <CR><LF>.<CR><LF>")
+			for {
+				dl, err := rw.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if dl == ".\r\n" || dl == ".\n" {
+					break
+				}
+			}
+			s.msgs.Add(1)
+			_ = writeLine("250 OK queued")
+		case upper == "QUIT":
+			_ = writeLine("221 Bye")
+			return
+		default:
+			_ = writeLine("502 Command not implemented")
+		}
+	}
+}
+
+func TestDispatcher_PersistentConnectionReuseAndHello(t *testing.T) {
+	srv := startMockSMTPServer(t, false, nil)
+	buf := buffer.NewMemoryBuffer(32)
+	defer buf.Close()
+
+	cfg := &config.Config{
+		Domain:                "example.com",
+		Hostname:              "mail.example.com",
+		SubmissionHost:        srv.ln.Addr().String(),
+		DispatcherConcurrency: 1,
+		SMTPTimeout:           5 * time.Second,
+	}
+
+	disp := NewDispatcher(cfg, buf, 1)
+	disp.Start()
+	defer disp.Stop(2 * time.Second)
+
+	for i := 0; i < 5; i++ {
+		if err := buf.Enqueue(context.Background(), &buffer.Message{
+			ID:      "reuse_" + string(rune('a'+i)),
+			From:    "sender@example.com",
+			To:      []string{"rcpt@example.com"},
+			Subject: "Reuse Test",
+			Text:    "Hello",
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for srv.msgs.Load() < 5 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.msgs.Load() != 5 {
+		t.Fatalf("expected 5 delivered messages, got %d", srv.msgs.Load())
+	}
+	if srv.conns.Load() != 1 {
+		t.Fatalf("expected 1 reused TCP connection across 5 messages, got %d", srv.conns.Load())
+	}
+	if _, ok := srv.heloSeen.Load("mail.example.com"); !ok {
+		t.Fatalf("expected EHLO mail.example.com to be sent")
+	}
+}
+
+func TestDispatcher_SocketDeadlineAbortsHungServer(t *testing.T) {
+	srv := startMockSMTPServer(t, true, nil)
+	buf := buffer.NewMemoryBuffer(10)
+	defer buf.Close()
+
+	cfg := &config.Config{
+		Domain:                "example.com",
+		Hostname:              "mail.example.com",
+		SubmissionHost:        srv.ln.Addr().String(),
+		DispatcherConcurrency: 1,
+		SMTPTimeout:           150 * time.Millisecond,
+	}
+
+	disp := NewDispatcher(cfg, buf, 1)
+	start := time.Now()
+	_, err := disp.deliverWithSession(nil, &buffer.Message{
+		ID:      "hung_1",
+		From:    "a@example.com",
+		To:      []string{"b@example.com"},
+		Subject: "Timeout test",
+		Text:    "Body",
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected timeout error against hung SMTP server")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected prompt deadline abort (~150ms), took %v", elapsed)
+	}
+}
+
+func TestDispatcher_5xxDeadLettersImmediatelyAnd4xxRetries(t *testing.T) {
+	// 1. 550 permanent error dead-letters immediately with 0 retries
+	tmpDir1 := t.TempDir()
+	disk1, err := buffer.NewDiskBufferWithOptions(tmpDir1, buffer.DiskBufferOptions{
+		ReadyCapacity: 10, ScheduledCapacity: 10, MaxAttempts: 5,
+	})
+	if err != nil {
+		t.Fatalf("disk1: %v", err)
+	}
+	defer disk1.Close()
+
+	srv5xx := startMockSMTPServer(t, false, func(_ int) string {
+		return "550 5.1.1 User unknown"
+	})
+	disp1 := NewDispatcher(&config.Config{
+		Domain: "example.com", Hostname: "mail.example.com",
+		SubmissionHost: srv5xx.ln.Addr().String(), SMTPTimeout: 2 * time.Second,
+	}, disk1, 1)
+	disp1.Start()
+	defer disp1.Stop(2 * time.Second)
+
+	if err := disk1.Enqueue(context.Background(), &buffer.Message{
+		ID: "perm_550", From: "a@example.com", To: []string{"bad@example.com"}, Subject: "S", Text: "T",
+	}); err != nil {
+		t.Fatalf("enqueue perm_550: %v", err)
+	}
+
+	dlqPath := filepath.Join(tmpDir1, "spool", "dead-letter", "perm_550.json")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(dlqPath); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(dlqPath); err != nil {
+		t.Fatalf("expected 550 error to move message immediately to dead-letter: %v", err)
+	}
+	if srv5xx.conns.Load() != 1 {
+		t.Fatalf("expected exactly 1 attempt (no retries) for 550 error, got %d", srv5xx.conns.Load())
+	}
+
+	// 2. 421 transient error retries and succeeds on attempt 2
+	tmpDir2 := t.TempDir()
+	disk2, err := buffer.NewDiskBufferWithOptions(tmpDir2, buffer.DiskBufferOptions{
+		ReadyCapacity: 10, ScheduledCapacity: 10, MaxAttempts: 3,
+	})
+	if err != nil {
+		t.Fatalf("disk2: %v", err)
+	}
+	defer disk2.Close()
+
+	srv4xx := startMockSMTPServer(t, false, func(att int) string {
+		if att == 1 {
+			return "421 4.7.0 Try again later"
+		}
+		return "250 OK"
+	})
+	disp2 := NewDispatcher(&config.Config{
+		Domain: "example.com", Hostname: "mail.example.com",
+		SubmissionHost: srv4xx.ln.Addr().String(), SMTPTimeout: 2 * time.Second,
+	}, disk2, 1)
+	disp2.Start()
+	defer disp2.Stop(2 * time.Second)
+
+	if err := disk2.Enqueue(context.Background(), &buffer.Message{
+		ID: "temp_421", From: "a@example.com", To: []string{"ok@example.com"}, Subject: "S", Text: "T",
+	}); err != nil {
+		t.Fatalf("enqueue temp_421: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for srv4xx.msgs.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if srv4xx.msgs.Load() != 1 {
+		t.Fatalf("expected transient 421 message to succeed on retry, delivered=%d", srv4xx.msgs.Load())
+	}
+}
+
+func TestDispatcher_TLSVerifyPolicy(t *testing.T) {
+	d := &Dispatcher{cfg: &config.Config{}}
+	if !d.shouldSkipTLSVerify("127.0.0.1") || !d.shouldSkipTLSVerify("localhost") || !d.shouldSkipTLSVerify("::1") {
+		t.Fatalf("expected loopback hosts to allow self-signed submission cert by default")
+	}
+	if d.shouldSkipTLSVerify("smtp.remote.example.com") {
+		t.Fatalf("expected non-loopback submission host to enforce TLS certificate verification by default")
+	}
+
+	d.cfg.SubmissionTLSInsecure = true
+	d.cfg.SubmissionTLSInsecureSet = true
+	if !d.shouldSkipTLSVerify("smtp.remote.example.com") {
+		t.Fatalf("expected explicit SubmissionTLSInsecure=true override to be honored")
 	}
 }

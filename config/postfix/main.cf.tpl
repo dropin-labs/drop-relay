@@ -83,7 +83,8 @@ smtpd_client_message_rate_limit = 100
 smtpd_client_connection_rate_limit = 30
 
 # ── Privacy & Header Hygiene ──────────────────────────────────────────────────
-header_checks = pcre:/etc/postfix/header_checks.pcre
+# Header scrubbing is applied exclusively to submission (:587) via subcleanup
+# in master.cf so inbound Port 25 mail is never mutated before DKIM verification.
 
 # ── Server Metadata ───────────────────────────────────────────────────────────
 smtpd_banner = $myhostname ESMTP drop-relay

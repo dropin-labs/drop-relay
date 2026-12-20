@@ -52,8 +52,12 @@ func runServer() {
 		log.Printf("[WARN] SECURITY WARNING: RELAY_API_KEY is unset and ALLOW_INSECURE_NO_AUTH=true; POST /v1/send is running WITHOUT authentication!")
 	}
 
-	log.Printf("[INFO] Initializing drop-relay v%s (domain=%s, hostname=%s, buffer=%s)",
-		Version, cfg.Domain, cfg.Hostname, cfg.BufferType)
+	log.Printf("[INFO] Initializing drop-relay v%s (domain=%s, hostname=%s, buffer=%s, workers=%d)",
+		Version, cfg.Domain, cfg.Hostname, cfg.BufferType, cfg.DispatcherConcurrency)
+
+	if cfg.BufferType == "redis" {
+		log.Printf("[WARN] BUFFER_TYPE=redis currently has known production limitations (stream ID acking, retry/DLQ, PEL recovery — tracked in the open RedisBuffer rewrite issue). Use BUFFER_TYPE=disk for production durability until resolved.")
+	}
 
 	// Initialize Buffer Engine
 	buf, err := buffer.NewBuffer(cfg)
@@ -63,9 +67,9 @@ func runServer() {
 	defer buf.Close()
 
 	// Initialize and Start Dispatcher Worker Pool
-	disp := dispatcher.NewDispatcher(cfg, buf, 5)
+	disp := dispatcher.NewDispatcher(cfg, buf, cfg.DispatcherConcurrency)
 	disp.Start()
-	log.Printf("[INFO] Delivery dispatcher pool started (target=%s)", cfg.SubmissionHost)
+	log.Printf("[INFO] Delivery dispatcher pool started (target=%s, workers=%d)", cfg.SubmissionHost, cfg.DispatcherConcurrency)
 
 	// Initialize HTTP Server
 	srv := relayHTTP.NewServer(cfg, buf)
@@ -84,18 +88,26 @@ func runServer() {
 	sig := <-stopCh
 	log.Printf("[INFO] Received signal %v. Initiating graceful shutdown...", sig)
 
-	// 1. Terminate HTTP ingress
+	// 1. Gracefully drain HTTP ingress (marks /readyz draining and finishes in-flight requests)
 	ctxShut, cancelShut := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelShut()
-	_ = srv.Close()
-	_ = ctxShut
+	if err := srv.Shutdown(ctxShut); err != nil {
+		log.Printf("[WARN] HTTP server graceful shutdown completed with error: %v", err)
+	}
 
-	// 2. Flush in-flight spool messages
-	log.Printf("[INFO] Draining active spool buffer (grace period: 10s)...")
-	disp.Stop(10 * time.Second)
-
-	// 3. Close buffer
-	_ = buf.Close()
+	// 2. Drain active dispatcher workers within container stop_grace_period budget
+	if cfg.BufferType == "memory" {
+		// Close memory buffer first so workers drain remaining queued items before exiting
+		log.Printf("[INFO] Draining in-memory spool buffer (grace period: 15s)...")
+		_ = buf.Close()
+		if !disp.Wait(15 * time.Second) {
+			disp.Stop(2 * time.Second)
+		}
+	} else {
+		log.Printf("[INFO] Draining active delivery workers (grace period: 15s)...")
+		disp.Stop(15 * time.Second)
+		_ = buf.Close()
+	}
 
 	log.Printf("[INFO] drop-relay shutdown complete.")
 }
