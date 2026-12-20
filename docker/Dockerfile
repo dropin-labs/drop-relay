@@ -13,14 +13,14 @@ RUN go mod download
 
 # Compile static binary
 COPY . .
-ARG VERSION=0.1.2
+ARG VERSION=0.2.0
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \
     -ldflags="-s -w -X main.Version=${VERSION}" \
     -o /bin/relay ./cmd/relay
 
 # ── Stage 2: Hardened Runtime ─────────────────────────────────────────────────
-FROM alpine:3.21
+FROM alpine:3.22
 
 # OCI Image Annotations
 LABEL org.opencontainers.image.title="drop-relay" \
@@ -30,8 +30,8 @@ LABEL org.opencontainers.image.title="drop-relay" \
     org.opencontainers.image.documentation="https://github.com/dropin-labs/drop-relay#readme" \
     org.opencontainers.image.licenses="Apache-2.0"
 
-# Install Postfix, OpenDKIM, Cyrus SASL, and runtime utilities
-RUN apk add --no-cache \
+# Upgrade base packages for CVE remediation and install Postfix, OpenDKIM, Cyrus SASL, and runtime utilities
+RUN apk upgrade --no-cache && apk add --no-cache \
     postfix \
     postfix-pcre \
     opendkim \
