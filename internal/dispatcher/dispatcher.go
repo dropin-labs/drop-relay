@@ -54,9 +54,11 @@ type Dispatcher struct {
 	sessionMaxMsgs   int
 	sessionNoopAfter time.Duration
 
-	wg     sync.WaitGroup
-	ctx    context.Context
-	cancel context.CancelFunc
+	wg          sync.WaitGroup
+	ctx         context.Context
+	cancel      context.CancelFunc
+	abortCtx    context.Context
+	abortCancel context.CancelFunc
 }
 
 // NewDispatcher initializes the background delivery worker pool.
@@ -73,6 +75,7 @@ func NewDispatcher(cfg *config.Config, buf buffer.Buffer, concurrency int) *Disp
 		timeout = cfg.SMTPTimeout
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	abortCtx, abortCancel := context.WithCancel(context.Background())
 	return &Dispatcher{
 		cfg:              cfg,
 		buffer:           buf,
@@ -84,6 +87,8 @@ func NewDispatcher(cfg *config.Config, buf buffer.Buffer, concurrency int) *Disp
 		sessionNoopAfter: defaultSessionNoopAfter,
 		ctx:              ctx,
 		cancel:           cancel,
+		abortCtx:         abortCtx,
+		abortCancel:      abortCancel,
 	}
 }
 
@@ -111,10 +116,34 @@ func (d *Dispatcher) Wait(timeout time.Duration) bool {
 	}
 }
 
-// Stop signals workers to stop dequeuing and waits up to timeout for active dispatches to finish.
+// Stop signals workers to stop dequeuing new messages, allows active in-flight
+// SMTP transactions to finish cleanly within the grace period, and forcibly aborts
+// any wedged sockets only if the drain budget expires.
 func (d *Dispatcher) Stop(timeout time.Duration) {
 	d.cancel()
-	d.Wait(timeout)
+	if timeout <= 0 {
+		d.abortCancel()
+		return
+	}
+
+	drainTimeout := timeout
+	var forceBudget time.Duration
+	if timeout > 2*time.Second {
+		forceBudget = 2 * time.Second
+		drainTimeout = timeout - forceBudget
+	} else if timeout > 200*time.Millisecond {
+		forceBudget = 200 * time.Millisecond
+		drainTimeout = timeout - forceBudget
+	}
+
+	if d.Wait(drainTimeout) {
+		d.abortCancel()
+		return
+	}
+	d.abortCancel()
+	if forceBudget > 0 {
+		d.Wait(forceBudget)
+	}
 }
 
 func (d *Dispatcher) worker(_ int) {
@@ -361,8 +390,8 @@ func (d *Dispatcher) dialSession() (*smtpSession, error) {
 func (d *Dispatcher) sendOnSession(sess *smtpSession, msg *buffer.Message, rawBytes []byte) error {
 	_ = sess.rawConn.SetDeadline(time.Now().Add(d.smtpTimeout))
 
-	// Unblock hung network I/O promptly on dispatcher shutdown.
-	stopCancel := context.AfterFunc(d.ctx, func() {
+	// Unblock wedged network I/O only when force-abort fires after the graceful drain window.
+	stopCancel := context.AfterFunc(d.abortCtx, func() {
 		_ = sess.rawConn.SetDeadline(time.Now())
 		_ = sess.rawConn.Close()
 	})

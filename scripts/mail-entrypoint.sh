@@ -174,9 +174,9 @@ parse_dkim_key_filename() {
     if [[ "$fname" == *"._domainkey."* ]]; then
         CUR_SEL="${fname%%._domainkey.*}"
         CUR_DOM="${fname#*._domainkey.}"
-    elif [[ "$fname" == *"--"* ]]; then
-        CUR_DOM="${fname%%--*}"
-        CUR_SEL="${fname#*--}"
+    elif [[ "$fname" == *"."*"--"* && "${fname##*--}" != *"."* ]]; then
+        CUR_DOM="${fname%--*}"
+        CUR_SEL="${fname##*--}"
     elif [[ "$fname" == *"."* ]]; then
         CUR_SEL="$default_sel"
         CUR_DOM="$fname"

@@ -463,3 +463,114 @@ func TestDispatcher_TLSVerifyPolicy(t *testing.T) {
 		t.Fatalf("expected explicit SubmissionTLSInsecure=true override to be honored")
 	}
 }
+
+func TestDispatcher_GracefulStopFinishesInFlightData(t *testing.T) {
+	dataEntered := make(chan struct{}, 1)
+	releaseData := make(chan struct{})
+	var delivered atomic.Int32
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		rw := bufio.NewReadWriter(bufio.NewReader(c), bufio.NewWriter(c))
+		writeLine := func(s string) {
+			_, _ = rw.WriteString(s + "\r\n")
+			_ = rw.Flush()
+		}
+		writeLine("220 slow.local ESMTP")
+		for {
+			line, err := rw.ReadString('\n')
+			if err != nil {
+				return
+			}
+			upper := strings.ToUpper(strings.TrimRight(line, "\r\n"))
+			switch {
+			case strings.HasPrefix(upper, "EHLO "):
+				writeLine("250 slow.local")
+			case strings.HasPrefix(upper, "MAIL FROM:"), strings.HasPrefix(upper, "RCPT TO:"):
+				writeLine("250 OK")
+			case upper == "DATA":
+				writeLine("354 Go ahead")
+				for {
+					dl, err := rw.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if dl == ".\r\n" || dl == ".\n" {
+						break
+					}
+				}
+				select {
+				case dataEntered <- struct{}{}:
+				default:
+				}
+				<-releaseData
+				delivered.Add(1)
+				writeLine("250 OK queued")
+			case upper == "QUIT":
+				writeLine("221 Bye")
+				return
+			}
+		}
+	}()
+
+	tmpDir := t.TempDir()
+	diskBuf, err := buffer.NewDiskBuffer(tmpDir, 10)
+	if err != nil {
+		t.Fatalf("NewDiskBuffer: %v", err)
+	}
+	defer diskBuf.Close()
+
+	disp := NewDispatcher(&config.Config{
+		Domain:         "example.com",
+		Hostname:       "mail.example.com",
+		SubmissionHost: ln.Addr().String(),
+		SMTPTimeout:    5 * time.Second,
+	}, diskBuf, 1)
+	disp.Start()
+
+	if err := diskBuf.Enqueue(context.Background(), &buffer.Message{
+		ID: "inflight_graceful", From: "a@example.com", To: []string{"b@example.com"}, Subject: "S", Text: "Body",
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	// Wait until the message is mid-DATA inside Postfix, then initiate Stop()
+	select {
+	case <-dataEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for worker to enter DATA phase")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		disp.Stop(2 * time.Second)
+		close(stopDone)
+	}()
+
+	// Hold briefly to verify Stop() does NOT immediately kill the active socket
+	time.Sleep(100 * time.Millisecond)
+	close(releaseData)
+
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Stop() did not finish after releasing in-flight DATA")
+	}
+
+	if delivered.Load() != 1 {
+		t.Fatalf("expected in-flight DATA transaction to finish cleanly, delivered=%d", delivered.Load())
+	}
+	if depth, _ := diskBuf.Depth(context.Background()); depth != 0 {
+		t.Fatalf("expected in-flight message to be Acked cleanly (depth=0), got depth=%d", depth)
+	}
+}
