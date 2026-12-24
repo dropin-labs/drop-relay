@@ -17,7 +17,7 @@ Thank you for your interest in contributing to `drop-relay`! We welcome issues, 
 ## 2. Development Setup
 
 ### Prerequisites
-* **Go**: `1.24+`
+* **Go**: `1.26+`
 * **Docker & Docker Compose**: `v20+` / `v2.20+`
 * **Make** and standard POSIX shell tools (`curl`, `jq`, `openssl`)
 

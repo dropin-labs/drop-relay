@@ -8,31 +8,42 @@ High-throughput, self-contained mail transfer agent (MTA) and deliverability pro
 
 ```
 OUTBOUND PATH
-[Client App] ──(HTTP POST :8080/v1/send)───┐
-                                          ├──► [Ingestion Engine] ──► [Spool Buffer]
-[Legacy App] ──(SMTP Submission :587)──────┘            │                (Memory / Redis)
-                                                        │                         │
-                                                        ▼                         ▼
-                                              [Header Sanitizer]       [MTA Dispatch Worker]
-                                              (Strip RFC 1918 IPs)                │
-                                                        │                         ▼
-                                                        └──────────────► [OpenDKIM Milter :8891]
-                                                                         (relaxed/relaxed RSA-2048)
-                                                                                  │
-                                                                                  ▼
-                                                                         [Postfix Queue Manager]
-                                                                                  │
-                                                  ┌───────────────────────────────┴───────────────────────────────┐
-                                                  ▼                                                               ▼
-                                       [Direct MX Delivery]                                            [Upstream Smart-Host]
-                                       (Opportunistic TLS 1.3)                                         (Configured Relay)
-                                                  │                                                               │
-                                                  ▼                                                               ▼
-                                       [Remote Recipient MTA]                                          [Third-Party Provider]
+[Client App] ──(HTTP POST :8080/v1/send)──► [Ingestion Engine] ──► [Disk Spool Buffer]
+                                             (Fail-Closed Auth,     spool/{ready,scheduled,
+                                              RFC 5321/5322,         dead-letter,corrupt,tmp}
+                                              CWE-93 & 413 Guard)         │
+                                                                          ▼
+                                                              [Pooled SMTP Dispatcher]
+                                                              (Reusable TLS+SASL, Deadlines,
+                                                               4xx Retry / 5xx Dead-Letter)
+                                                                          │
+[Legacy App] ──(SMTP Submission :587)─────────────────────────────────────┴──► [Postfix submission :587]
+                                                                                     │
+                                                                                     ▼
+                                                                             [subcleanup PCRE]
+                                                                             (REPLACE internal Received,
+                                                                              IGNORE client fingerprints)
+                                                                                     │
+                                                                                     ▼
+                                                                             [OpenDKIM Milter :8891]
+                                                                             (relaxed/relaxed RSA-2048,
+                                                                              fail-closed tempfail on :587)
+                                                                                     │
+                                                                                     ▼
+                                                                             [Postfix Queue Manager]
+                                                                                     │
+                                                  ┌──────────────────────────────────┴──────────────────────────────────┐
+                                                  ▼                                                                     ▼
+                                       [Direct MX Delivery]                                                  [Upstream Smart-Host]
+                                       (Opportunistic TLS 1.2+)                                              (Mandatory TLS, [host]:port)
+                                                  │                                                                     │
+                                                  ▼                                                                     ▼
+                                       [Remote Recipient MTA]                                                [Third-Party Provider]
 
 INBOUND PATH
-[External MTA] ──► [Postfix MX :25] ──► [Milter Verify] ──► [Pre-Queue Policy] ──► [Pipe Transport] ──► [Webhook Bridge] ──► [Client API]
-                   (Port 25)            (OpenDKIM / SPF)      (Static / HTTP / Redis)  (mail-ingest.sh)     (HMAC-SHA256)
+[External MTA] ──► [Postfix MX :25] ──► [OpenDKIM Verify] ──► [relay-ingest Pipe] ──► [Webhook Bridge] ──► [Client API]
+                   (Port 25; bypasses   (Mode sv; loopback    (mail-ingest.sh)        (HMAC-SHA256)
+                    subcleanup)          TrustedHosts only)
 ```
 
 ---
@@ -40,29 +51,31 @@ INBOUND PATH
 ## 2. Ingestion & Delivery Internals
 
 ### 2.1 Outbound Channels
-1. **REST API (`POST /v1/send`)**: Accept JSON or multipart MIME payloads. Authenticates via `Authorization: Bearer <API_KEY>`. Normalizes CRLF line breaks (`\r\n`), injects compliant RFC 5322 headers (`Message-ID`, `Date`), and dispatches to the spool buffer.
-2. **SMTP Submission (`:587`)**: RFC 6409 submission daemon. Requires explicit STARTTLS (`!SSLv2, !SSLv3, !TLSv1, !TLSv1.1`) and Cyrus SASL authentication. Non-authenticated client connections are rejected pre-handshake.
+1. **REST API (`POST /v1/send`)**: Accepts JSON payloads with fail-closed Bearer authentication (`Authorization: Bearer <RELAY_API_KEY>`). Strictly parses and canonicalizes `From`/`To`/`Cc`/`Bcc` addresses, rejects CRLF/NUL injection and protected-header overrides (`422`), enforces raw and Quoted-Printable expanded size bounds (`413`), generates collision-free CSPRNG message IDs, and atomically spools to the constant-RAM directory-indexed `DiskBuffer` (`spool/{ready,scheduled,dead-letter,corrupt,tmp}`). A pool of persistent SMTP workers (`DISPATCHER_CONCURRENCY`, default `6`) reuses STARTTLS+SASL sessions to local Postfix `:587` with strict socket deadlines (`SMTP_TIMEOUT`, default `30s`), classifying `4xx` for capped backoff retry and `5xx` for immediate dead-lettering.
+2. **SMTP Submission (`:587`)**: RFC 6409 submission daemon. Requires explicit STARTTLS (`!SSLv2, !SSLv3, !TLSv1, !TLSv1.1`) and Cyrus SASL authentication (`sasldb2`), rejects non-FQDN recipients, applies dedicated submission rate limits (`SUBMISSION_CONN_RATE_LIMIT=500`, `SUBMISSION_MSG_RATE_LIMIT=5000`), routes through `subcleanup`, and enforces fail-closed DKIM signing (`milter_default_action=tempfail`).
 
 ### 2.2 Header Sanitization & Privacy
-Outbound messages pass through Postfix `header_checks` before transport. Internal container topologies and client identifiers are purged to prevent topology leakage:
+Outbound submissions on `:587` pass through a dedicated Postfix `subcleanup` service (`header_checks.pcre`) before OpenDKIM signing, leaving inbound Port 25 mail bit-for-bit untouched for DKIM verification. Per Postfix `MILTER_README`, Postfix's internal `Received:` header is sanitized with `REPLACE` (never `IGNORE`), while client fingerprint headers are stripped:
 
 ```pcre
-# Strip internal overlay network hops
-/^\s*Received:.*(10\.\d+|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.0\.0\.1|dropin-network)/ IGNORE
-# Strip client fingerprint headers
-/^\s*(User-Agent|X-Mailer|X-Originating-IP):/ IGNORE
+# Sanitize internal RFC 1918 / loopback Received hops with anchored IP octets
+/^\s*Received:.*((?<![0-9.])10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![0-9.])|...|(?<![0-9.])127\.0\.0\.1(?![0-9.])|\[::1\]|\blocalhost\b)/ REPLACE Received: from authenticated-client (localhost [127.0.0.1])
+# Strip client fingerprint headers on outbound submission
+/^\s*(User-Agent|X-Mailer|X-Originating-IP|X-Client-IP):/ IGNORE
 ```
 
 ### 2.3 Cryptography & Signing
 - **Milter Protocol**: Postfix interfaces with OpenDKIM daemon over internal loopback socket (`inet:127.0.0.1:8891`).
+- **Fail-Closed Outbound Signing**: Port 587 sets `-o milter_default_action=tempfail` so outbound mail is deferred rather than sent unsigned if OpenDKIM is unavailable; Port 25 retains `accept` for inbound continuity.
+- **Loopback Trust Boundary**: `TrustedHosts` (`InternalHosts` / `ExternalIgnoreList`) defaults strictly to `127.0.0.1`, `::1`, `localhost` (SASL-authenticated `:587` clients are signed automatically via milter auth macros; optional extras via `OPENDKIM_EXTRA_TRUSTED_HOSTS`).
 - **Canonicalization**: Enforces `relaxed/relaxed` for both header and body hashes (`bh=`), preventing DKIM invalidation caused by upstream MTA whitespace and QP transformations.
 - **Oversigning**: `OversignHeaders From` prevents replay attacks that append secondary malicious `From` headers.
 
 ### 2.4 Inbound Ingestion Pipeline
-1. Inbound connections land on TCP port 25. Postfix enforces `smtpd_recipient_restrictions` rejecting non-FQDN hostnames and invalid recipient syntax.
-2. Verified messages are handed to the `drop-ingest` pipe transport (`/usr/local/bin/mail-ingest.sh`).
-3. The bridge calculates an HMAC-SHA256 signature of the raw `.eml` payload using `RELAY_INTEGRITY_SECRET`.
-4. Payload is delivered to `INBOUND_WEBHOOK_URL` as `Content-Type: message/rfc822` with headers:
+1. Inbound connections land on TCP port 25. Postfix enforces `smtpd_recipient_restrictions` rejecting non-FQDN/unknown recipient domains and unauthorized relaying, and verifies inbound DKIM signatures via OpenDKIM (`Mode sv`) without header mutation.
+2. Accepted messages for `$mydomain` are handed to the `relay-ingest` pipe transport (`/usr/local/bin/mail-ingest.sh`) *(replacement with an in-process Go LMTP server + pre-queue recipient verifier is tracked in [#4](https://github.com/dropin-labs/drop-relay/issues/4))*.
+3. The bridge writes safely to a `mktemp` file (returning `EX_TEMPFAIL` on `/tmp` ENOSPC or OpenSSL errors) and calculates an HMAC-SHA256 signature of the raw `.eml` payload using `RELAY_INTEGRITY_SECRET` (loaded via shell-quoted `/etc/drop-relay/inbound.env`).
+4. Payload is delivered to `INBOUND_WEBHOOK_URL` as `Content-Type: message/rfc822` with `--connect-timeout 5 --max-time 20` and headers:
    - `X-Relay-Signature`: Hex-encoded HMAC-SHA256.
    - `X-Relay-Sender`: Envelope sender (RFC 5321 MAIL FROM).
    - `X-Relay-Recipient`: Envelope recipient (RFC 5321 RCPT TO).
@@ -77,27 +90,34 @@ Outbound messages pass through Postfix `header_checks` before transport. Interna
 
 | Architecture Choice | Selection | Alternative Evaluated | Engineering Rationale |
 |:---|:---|:---|:---|
-| **MTA Core Engine** | Postfix 3.9+ | Haraka / Exim / Custom Go daemon | Battle-tested RFC conformance, unmatched queue isolation, robust kernel-level socket management, low memory footprint (<40MB). |
+| **MTA Core Engine** | Postfix 3.9+ | Haraka / Exim / Custom Go daemon | Battle-tested RFC conformance, unmatched queue isolation, robust kernel-level socket management, low memory footprint (<65MB). |
 | **Milter System** | OpenDKIM | Rspamd / dkimpy | Dedicated, single-responsibility C daemon with native POSIX milter protocol support and minimal resource consumption. |
 | **Submission Auth** | Cyrus SASL (`sasldb2`) | Dovecot / PAM / LDAP | Independent, lightweight credential database with zero external daemon runtime dependencies. |
-| **Inbound Integration**| Pipe transport (`pipe`) | LMTP / Maildir polling | Instant event-driven HTTP delivery; leverages Postfix spool directly for temporary backoff when upstream API is degraded. |
-| **Queue Resilience** | Hybrid (Spool + Redis) | Pure In-Memory FIFO | Guarantees zero data loss across container restarts; allows scale-out dispatch workers via Redis consumer groups. |
+| **Inbound Integration**| Pipe transport (`relay-ingest`) | Go LMTP (planned in [#4](https://github.com/dropin-labs/drop-relay/issues/4)) | Simple event-driven HTTP delivery backed by Postfix spool backoff; migrating to in-process Go LMTP in v0.3.0. |
+| **Queue Resilience** | Directory-Indexed Disk Spool (`DiskBuffer`) | Pure In-Memory FIFO / Embedded DB | Pure-stdlib crash durability with constant RAM (only IDs/timestamps indexed in memory; bodies read lazily), single min-heap timer, and dead-letter quarantine; Redis Streams rewrite ([#3](https://github.com/dropin-labs/drop-relay/issues/3)) and Kafka ([#7](https://github.com/dropin-labs/drop-relay/issues/7)) planned for multi-node scale-out. |
 
 ---
 
 ## 4. Deliverability, Reputation & Backoff Policy
 
 ### 4.1 Connection & Destination Limits
-To maintain high IP reputation and prevent remote rate-limit blacklisting:
+To balance throughput with high IP reputation and prevent remote rate-limit blacklisting:
 
 ```ini
-# Concurrent connections per remote domain
-default_destination_concurrency_limit = 5
-# Minimum interval between deliveries to same MX
-default_destination_rate_delay = 1s
-# Anvil anti-abuse: per-client connection limits
+# Concurrent connections per remote domain (configurable)
+default_destination_concurrency_limit = 5        # DESTINATION_CONCURRENCY_LIMIT
+# Delivery delay per destination (0s default so concurrency=5 is active;
+# setting >0s for IP warm-up automatically raises failed_cohort_limit to 20)
+default_destination_rate_delay = 0s              # DESTINATION_RATE_DELAY
+default_destination_concurrency_failed_cohort_limit = 1  # auto 20 if rate_delay > 0
+
+# Port 25 public inbound anvil anti-abuse limits (per 60s)
 smtpd_client_connection_rate_limit = 30
 smtpd_client_message_rate_limit = 100
+
+# Port 587 authenticated submission limits (per 60s, configurable)
+submission: smtpd_client_connection_rate_limit = 500   # SUBMISSION_CONN_RATE_LIMIT
+submission: smtpd_client_message_rate_limit = 5000     # SUBMISSION_MSG_RATE_LIMIT
 ```
 
 ### 4.2 Retry & Backoff Schedule

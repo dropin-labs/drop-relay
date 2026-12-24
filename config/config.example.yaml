@@ -6,12 +6,17 @@
 domain: "example.com"
 hostname: "mail.example.com"
 port_http: 8080
-api_key: "change_me_to_a_secure_random_hex_string"
+api_key: "change_me_to_a_secure_random_hex_string" # Required (fail-closed)
+allow_insecure_no_auth: false
 
 # ── Internal SMTP Submission (Port 587) ───────────────────────────────────────
 smtp_user: "relay_user"
 smtp_pass: "change_me_to_a_secure_submission_password"
 submission_host: "127.0.0.1:587"
+dispatcher_concurrency: 6
+smtp_timeout: 30s
+opendkim_addr: "127.0.0.1:8891"
+readyz_check_daemons: false # Set true in container runtime (Dockerfile sets READYZ_CHECK_DAEMONS=true)
 
 # ── DKIM Cryptography ─────────────────────────────────────────────────────────
 dkim_selector: "relay"
@@ -35,8 +40,11 @@ integrity_secret: "change_me_to_a_secure_hmac_secret"
 
 # ── Message Queue & Backpressure ──────────────────────────────────────────────
 max_message_size: 26214400 # 25 MB
-buffer_type: "disk"         # "disk" (crash-durable), "memory", or "redis"
+buffer_type: "disk"         # "disk" (default, crash-durable), "memory", or "redis" (experimental)
 buffer_capacity: 10000
+scheduled_capacity: 10000
+max_delivery_attempts: 5
+max_schedule_horizon: 720h  # 30 days
 spool_dir: "/var/spool/drop-relay" # Persistent spool directory (for buffer_type: "disk")
 
 # ── Redis Settings (if buffer_type: "redis") ──────────────────────────────────
