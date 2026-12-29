@@ -32,7 +32,7 @@ Inbound MX ────►│ [Postfix :25] ──► [OpenDKIM Verify] ──�
                 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-For complete technical specifications, retry backoff equations, and kernel socket topologies, read the **[Architecture Specification](ARCHITECTURE.md)**.
+For complete technical specifications, retry backoff equations, and kernel socket topologies, read the **[Architecture Specification](ARCHITECTURE.md)**. For version history and upgrade notes, see **[CHANGELOG.md](CHANGELOG.md)**.
 
 ---
 
@@ -40,7 +40,7 @@ For complete technical specifications, retry backoff equations, and kernel socke
 
 * **Dual Ingestion Engine**: Accept mail via fail-closed JSON REST API (`POST /v1/send` with strict RFC 5321/5322 validation, CWE-93 CRLF protection, and Quoted-Printable `413` size guard) or standard RFC 6409 SMTP submission (`:587`) with mandatory STARTTLS and Cyrus SASL authentication.
 * **Constant-RAM Crash-Durable Spool**: Default directory-indexed `disk` spool (`spool/{ready,scheduled,dead-letter,corrupt,tmp}`) with lazy body reads, single min-heap scheduler, atomic `fsync` + rename persistence, separate ready/scheduled backpressure quotas (`503 Service Unavailable`), capped backoff, and dead-letter quarantine. Also supports bounded `memory` mode (and experimental `redis` mode pending [#3](https://github.com/dropin-labs/drop-relay/issues/3)).
-* **Pooled SMTP Dispatch & Supervision**: Per-worker reusable STARTTLS+SASL sessions with strict socket deadlines, `4xx`/`5xx` error classification, graceful drain without aborting in-flight `DATA`, and full 3-daemon supervision (`relay`, `postfix`, `opendkim`).
+* **Pooled SMTP Dispatch & Silent Supervision**: Per-worker reusable STARTTLS+SASL sessions with strict socket deadlines, proactive `30s` idle `QUIT` reaping (releasing Postfix `smtpd` slots with zero idle timers), `4xx`/`5xx` error classification, graceful drain without aborting in-flight `DATA`, and zero-fork `/proc/<pid>/status` 3-daemon supervision (`relay`, `postfix`, `opendkim`) with zero syslog flooding.
 * **Inbound Webhook Pipe Bridge**: Listens on Port 25, verifies inbound DKIM untouched, captures raw `.eml` envelopes safely via `relay-ingest` (`mail-ingest.sh`), signs payloads with HMAC-SHA256 (`X-Relay-Signature`), and dispatches to HTTP webhooks with POSIX `<sysexits.h>` exit code mapping (`0` OK, `67` Hard Bounce, `75` Deferral).
 * **Automated Cryptography**: Automatic 2048-bit RSA DKIM keygen (`relay generate-dkim`), fail-closed signing on `:587` (`tempfail`), loopback-only `TrustedHosts`, unambiguous multi-tenant key discovery (`<selector>._domainkey.<domain>.private`, `<domain>--<selector>.private`, `<domain>.private`, `<selector>.private`), and RFC 4408 chunked DNS TXT formatting.
 * **Submission-Only Header Hygiene**: Dedicated `subcleanup` PCRE filter on `:587` sanitizes internal RFC 1918/loopback `Received` hops via `REPLACE` and strips client `User-Agent`/`X-Mailer` fingerprints without mutating inbound Port 25 mail.
@@ -51,6 +51,26 @@ For complete technical specifications, retry backoff equations, and kernel socke
 ---
 
 ## Quickstart
+
+### Container Images & Release Packages
+Multi-arch (`linux/amd64`, `linux/arm64`) container images are published on GitHub Container Registry:
+```bash
+# Immutable patch pin (recommended for production)
+docker pull ghcr.io/dropin-labs/drop-relay:0.2.2
+
+# Rolling minor tag (automatically tracks 0.2.x patch releases)
+docker pull ghcr.io/dropin-labs/drop-relay:0.2
+
+# Latest stable release
+docker pull ghcr.io/dropin-labs/drop-relay:latest
+```
+
+Pre-built static CLI binaries (`relay`, `relay generate-dkim`, `relay export-env`, `relay version`) for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` plus `SHA256SUMS.txt` are published on every [GitHub Release](https://github.com/dropin-labs/drop-relay/releases):
+```bash
+curl -fsSLO https://github.com/dropin-labs/drop-relay/releases/latest/download/drop-relay_0.2.2_linux_amd64.tar.gz
+curl -fsSLO https://github.com/dropin-labs/drop-relay/releases/latest/download/SHA256SUMS.txt
+grep linux_amd64 SHA256SUMS.txt | sha256sum -c -
+```
 
 ### 1. Initialize Environment & Keys
 ```bash
@@ -236,7 +256,7 @@ Mount keys read-only (`:ro`) under `/etc/opendkim/keys` or `/etc/relay/dkim`. Ke
 `drop-relay` is engineered for mission-critical infrastructure with strict security gating:
 
 * **Fail-Closed Defaults & Least-Privilege Isolation**: `POST /v1/send` fails closed when `RELAY_API_KEY` is unset and `config.Load()` fails fast on invalid configuration; `/usr/local/bin/relay` runs as unprivileged user `relay` (`UID 10001` via `su-exec`) without access to DKIM keys, `sasldb2`, or `UPSTREAM_AUTH_PASS`; Compose binds `:8080`, `:587`, and Redis `:6379` to `127.0.0.1` by default, enables `no-new-privileges:true`, drops all Linux capabilities (`cap_drop: [ALL]`), and retains only the 8 minimal caps needed by Postfix/OpenDKIM (`NET_BIND_SERVICE`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, `CHOWN`, `FOWNER`, `FSETID`, `KILL`).
-* **Automated CVE Scans**: Continuous vulnerability, misconfiguration, and secret scanning via **Aqua Security Trivy** on Alpine 3.22, plus Go `1.26` `-race` and live 8-cap in-container Postfix smoke testing in CI.
+* **Automated CVE Scans & Alpine Runtime Gates**: Continuous vulnerability, misconfiguration, and secret scanning via **Aqua Security Trivy** on Alpine 3.22, plus Go `1.26` `-race` and live 8-cap in-container Postfix, Alpine BusyBox `mail-ingest.sh` HMAC, and `postfix_master_alive` crash supervision testing in CI.
 * **Submission-Only Header Scrubbing & Modern SASL**: Dedicated `subcleanup` PCRE filter on `:587` sanitizes internal `Received` headers via `REPLACE` and strips client `User-Agent`/`X-Mailer` metadata while keeping inbound Port 25 mail untouched for DKIM verification; `:587` restricts SASL to `PLAIN`/`LOGIN` over mandatory STARTTLS (deprecated MD5 SASL plugins removed).
 
 To run local security audits:

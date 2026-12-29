@@ -53,7 +53,7 @@ ignore-unfixed: true
 ```
 
 * **SARIF Integration**: All scans output SARIF (`security-events: write`) uploaded directly to GitHub Advanced Security tab.
-* **Release Gate**: Multi-arch publishing to GitHub Container Registry (`ghcr.io`) is gated behind a clean Trivy scan.
+* **Release Gate & Supply-Chain Integrity**: Multi-arch GHCR publishing (`:<version>`, `:<major>.<minor>`, `:latest`) and cross-platform static binary archive uploads (`SHA256SUMS.txt`) are gated behind a clean Trivy scan with job-scoped least-privilege GitHub Actions permissions (`contents: read` default).
 
 ### 3. Local Security Auditing
 Developers and platform engineers can reproduce CI scans locally without installing Trivy:

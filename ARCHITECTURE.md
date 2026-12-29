@@ -51,7 +51,7 @@ INBOUND PATH
 ## 2. Ingestion & Delivery Internals
 
 ### 2.1 Outbound Channels
-1. **REST API (`POST /v1/send`)**: Accepts JSON payloads with fail-closed Bearer authentication (`Authorization: Bearer <RELAY_API_KEY>`), running as dedicated non-root user `relay` (`UID 10001`). Strictly parses and canonicalizes `From`/`To`/`Cc`/`Bcc` addresses, rejects CRLF/NUL injection and protected-header overrides (`422`), enforces raw and Quoted-Printable expanded size bounds (`413`), generates collision-free CSPRNG message IDs, and atomically spools to the constant-RAM directory-indexed `DiskBuffer` (`spool/{ready,scheduled,dead-letter,corrupt,tmp}`). Configuration is unified across YAML and environment variables via `relay export-env` with fail-fast startup validation, and queue backlog is exposed directly to Prometheus via self-updating `GaugeFunc` collectors (`relay_queue_depth`, `relay_queue_ready`, `relay_queue_scheduled`). A pool of persistent SMTP workers (`DISPATCHER_CONCURRENCY`, default `6`) reuses STARTTLS+SASL sessions to local Postfix `:587` with strict socket deadlines (`SMTP_TIMEOUT`, default `30s`), classifying `4xx` for capped backoff retry and `5xx` for immediate dead-lettering.
+1. **REST API (`POST /v1/send`)**: Accepts JSON payloads with fail-closed Bearer authentication (`Authorization: Bearer <RELAY_API_KEY>`), running as dedicated non-root user `relay` (`UID 10001`). Strictly parses and canonicalizes `From`/`To`/`Cc`/`Bcc` addresses, rejects CRLF/NUL injection and protected-header overrides (`422`), enforces raw and Quoted-Printable expanded size bounds (`413`), generates collision-free CSPRNG message IDs, and atomically spools to the constant-RAM directory-indexed `DiskBuffer` (`spool/{ready,scheduled,dead-letter,corrupt,tmp}`). Configuration is unified across YAML and environment variables via `relay export-env` with fail-fast startup validation, and queue backlog is exposed directly to Prometheus via self-updating `GaugeFunc` collectors (`relay_queue_depth`, `relay_queue_ready`, `relay_queue_scheduled`). A pool of persistent SMTP workers (`DISPATCHER_CONCURRENCY`, default `6`) reuses STARTTLS+SASL sessions to local Postfix `:587` with strict socket deadlines (`SMTP_TIMEOUT`, default `30s`), proactively sends clean SMTP `QUIT` after `sessionIdleTTL` (`30s`) of inactivity (returning to zero-timer dormant blocking instead of pinning Postfix `smtpd` child processes until Postfix's 5-minute `smtpd_timeout`), and classifies `4xx` for capped backoff retry and `5xx` for immediate dead-lettering.
 2. **SMTP Submission (`:587`)**: RFC 6409 submission daemon. Requires explicit STARTTLS (`!SSLv2, !SSLv3, !TLSv1, !TLSv1.1`) and Cyrus SASL authentication (`PLAIN`/`LOGIN` via `sasldb2`), rejects non-FQDN recipients, applies dedicated submission rate limits (`SUBMISSION_CONN_RATE_LIMIT=500`, `SUBMISSION_MSG_RATE_LIMIT=5000`), routes through `subcleanup`, and enforces fail-closed DKIM signing (`milter_default_action=tempfail`).
 
 ### 2.2 Header Sanitization & Privacy
@@ -74,7 +74,7 @@ Outbound submissions on `:587` pass through a dedicated Postfix `subcleanup` ser
 ### 2.4 Inbound Ingestion Pipeline
 1. Inbound connections land on TCP port 25. Postfix enforces `smtpd_recipient_restrictions` rejecting non-FQDN/unknown recipient domains and unauthorized relaying, and verifies inbound DKIM signatures via OpenDKIM (`Mode sv`) without header mutation.
 2. Accepted messages for `$mydomain` are handed to the `relay-ingest` pipe transport (`/usr/local/bin/mail-ingest.sh`) *(replacement with an in-process Go LMTP server + pre-queue recipient verifier is tracked in [#4](https://github.com/dropin-labs/drop-relay/issues/4))*.
-3. The bridge writes safely to a `mktemp` file (returning `EX_TEMPFAIL` on `/tmp` ENOSPC or OpenSSL errors) and calculates an HMAC-SHA256 signature of the raw `.eml` payload using `RELAY_INTEGRITY_SECRET` (loaded via shell-quoted `/etc/drop-relay/inbound.env`).
+3. The bridge writes safely to an Alpine BusyBox-compatible `mktemp` file (`/tmp/relay_inbound.eml.XXXXXX`, returning `EX_TEMPFAIL` on `/tmp` ENOSPC or OpenSSL errors) and calculates an HMAC-SHA256 signature of the raw `.eml` payload using `RELAY_INTEGRITY_SECRET` (loaded via shell-quoted `/etc/drop-relay/inbound.env`).
 4. Payload is delivered to `INBOUND_WEBHOOK_URL` as `Content-Type: message/rfc822` with `--connect-timeout 5 --max-time 20` and headers:
    - `X-Relay-Signature`: Hex-encoded HMAC-SHA256.
    - `X-Relay-Sender`: Envelope sender (RFC 5321 MAIL FROM).
@@ -83,6 +83,9 @@ Outbound submissions on `:587` pass through a dedicated Postfix `subcleanup` ser
    - `200..204` -> `EX_OK` (0): Postfix discards spool entry; delivery successful.
    - `404` -> `EX_NOUSER` (67): Postfix generates hard bounce (550 User unknown).
    - Any other code or network timeout -> `EX_TEMPFAIL` (75): Message stays in Postfix spool and retries with backoff.
+
+### 2.5 Container Process Supervision
+`scripts/mail-entrypoint.sh` supervises all three critical daemons (`relay`, Postfix `master`, and `opendkim`) every 2 seconds. Postfix liveness is verified via zero-fork, zombie-safe `/proc/<pid>/status` inspection (`postfix_master_alive` reading `/var/spool/postfix/pid/master.pid` with `pidof master` fallback) rather than invoking `postfix status`, eliminating `postlog` syslog flooding while ensuring any fatal daemon crash triggers clean shutdown and non-zero container exit for orchestrator restart.
 
 ---
 
