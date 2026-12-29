@@ -519,3 +519,83 @@ func TestServer_ReadyzDaemonProbesAndDraining(t *testing.T) {
 		t.Fatalf("expected 503 while draining, got %d (%s)", rec3.Code, rec3.Body.String())
 	}
 }
+
+func TestServer_MetricsQueueDepthSelfUpdatesWithoutHealthz(t *testing.T) {
+	// Verify creating multiple servers never panics on duplicate Prometheus registration
+	srv1, buf1 := setupTestServer()
+	_ = srv1
+	_ = buf1.Close()
+
+	srv, buf := setupTestServer()
+	defer buf.Close()
+
+	scrapeMetrics := func() string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics failed: %d", rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	assertMetric := func(body, line string) {
+		t.Helper()
+		if !strings.Contains(body, line) {
+			t.Fatalf("expected /metrics to contain %q, body snippet:\n%s", line, body)
+		}
+	}
+
+	// 1. Initial empty state (never calling /healthz)
+	m0 := scrapeMetrics()
+	assertMetric(m0, "relay_queue_depth 0")
+	assertMetric(m0, "relay_queue_ready 0")
+	assertMetric(m0, "relay_queue_scheduled 0")
+
+	// 2. Send 1 immediate + 1 scheduled message via POST /v1/send
+	send := func(payload string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/send", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer secret-test-token")
+		rec := httptest.NewRecorder()
+		srv.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST /v1/send failed: %d (%s)", rec.Code, rec.Body.String())
+		}
+		var resp SendResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return resp.ID
+	}
+
+	immID := send(`{"from":"a@example.com","to":"b@example.com","subject":"Now","text":"Hi"}`)
+	schedID := send(`{"from":"a@example.com","to":"b@example.com","subject":"Later","text":"Hi","delay":"1h"}`)
+
+	m1 := scrapeMetrics()
+	assertMetric(m1, "relay_queue_depth 2")
+	assertMetric(m1, "relay_queue_ready 1")
+	assertMetric(m1, "relay_queue_scheduled 1")
+
+	// 3. Dequeue & Ack immediate message -> GaugeFunc must drop automatically without /healthz!
+	msg, err := buf.Dequeue(context.Background())
+	if err != nil || msg.ID != immID {
+		t.Fatalf("Dequeue immediate failed: msg=%v err=%v", msg, err)
+	}
+	if err := buf.Ack(context.Background(), msg.ID); err != nil {
+		t.Fatalf("Ack immediate failed: %v", err)
+	}
+
+	m2 := scrapeMetrics()
+	assertMetric(m2, "relay_queue_depth 1")
+	assertMetric(m2, "relay_queue_ready 0")
+	assertMetric(m2, "relay_queue_scheduled 1")
+
+	// 4. Ack scheduled message -> all gauges return to 0 without /healthz!
+	if err := buf.Ack(context.Background(), schedID); err != nil {
+		t.Fatalf("Ack scheduled failed: %v", err)
+	}
+
+	m3 := scrapeMetrics()
+	assertMetric(m3, "relay_queue_depth 0")
+	assertMetric(m3, "relay_queue_ready 0")
+	assertMetric(m3, "relay_queue_scheduled 0")
+}

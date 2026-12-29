@@ -7,9 +7,16 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+)
+
+const (
+	redisDepthCacheTTL       = 5 * time.Second
+	redisDepthRefreshTimeout = 2 * time.Second
 )
 
 // RedisBuffer implements Buffer backed by Redis Streams.
@@ -18,6 +25,15 @@ type RedisBuffer struct {
 	stream       string
 	group        string
 	consumerName string
+
+	depthCache     atomic.Int64
+	depthUpdatedAt atomic.Int64 // UnixNano
+	refreshing     atomic.Bool
+	closed         atomic.Bool
+	bgMu           sync.Mutex
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+	bgWg           sync.WaitGroup
 }
 
 // NewRedisBuffer initializes a Redis Streams buffer and ensures the consumer group exists.
@@ -51,12 +67,20 @@ func NewRedisBuffer(redisURL, stream, group string) (*RedisBuffer, error) {
 		return nil, fmt.Errorf("failed to create redis consumer group: %w", err)
 	}
 
-	return &RedisBuffer{
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	b := &RedisBuffer{
 		client:       client,
 		stream:       stream,
 		group:        group,
 		consumerName: consumerName,
-	}, nil
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
+	}
+	if initialLen, lErr := client.XLen(ctx, stream).Result(); lErr == nil {
+		b.depthCache.Store(initialLen)
+		b.depthUpdatedAt.Store(time.Now().UnixNano())
+	}
+	return b, nil
 }
 
 // Enqueue serializes the message to JSON and appends it to the Redis stream via XADD.
@@ -131,12 +155,73 @@ func (b *RedisBuffer) Nack(ctx context.Context, id string, err error) error {
 	return nil
 }
 
-// Depth returns the total message count currently retained in the stream.
+// Depth returns the live stream length directly from Redis (used by /healthz and /readyz)
+// and refreshes the non-blocking cache consumed by Prometheus /metrics.
 func (b *RedisBuffer) Depth(ctx context.Context) (int64, error) {
-	return b.client.XLen(ctx, b.stream).Result()
+	n, err := b.client.XLen(ctx, b.stream).Result()
+	if err == nil {
+		b.depthCache.Store(n)
+		b.depthUpdatedAt.Store(time.Now().UnixNano())
+	}
+	return n, err
 }
 
-// Close closes the underlying Redis client connection pool.
+// Stats returns the cached Redis backlog in O(1) without blocking Prometheus /metrics scrapes.
+// When the cache is older than 5s, a single bounded background refresh is triggered.
+func (b *RedisBuffer) Stats(_ context.Context) (QueueStats, error) {
+	cached := b.depthCache.Load()
+	if cached < 0 {
+		cached = 0
+	}
+
+	lastUpdated := b.depthUpdatedAt.Load()
+	if !b.closed.Load() && b.client != nil && time.Since(time.Unix(0, lastUpdated)) >= redisDepthCacheTTL {
+		if b.refreshing.CompareAndSwap(false, true) {
+			b.bgMu.Lock()
+			if b.closed.Load() || b.client == nil {
+				b.bgMu.Unlock()
+				b.refreshing.Store(false)
+			} else {
+				b.bgWg.Add(1)
+				b.bgMu.Unlock()
+				go func() {
+					defer b.bgWg.Done()
+					defer b.refreshing.Store(false)
+
+					ctx, cancel := context.WithTimeout(b.bgCtx, redisDepthRefreshTimeout)
+					defer cancel()
+
+					if n, err := b.client.XLen(ctx, b.stream).Result(); err == nil {
+						b.depthCache.Store(n)
+						b.depthUpdatedAt.Store(time.Now().UnixNano())
+					}
+				}()
+			}
+		}
+	}
+
+	return QueueStats{
+		Total:     cached,
+		Ready:     cached,
+		Scheduled: 0,
+	}, nil
+}
+
+// Close closes the underlying Redis client connection pool and waits for any background depth refresh.
 func (b *RedisBuffer) Close() error {
-	return b.client.Close()
+	b.bgMu.Lock()
+	if !b.closed.CompareAndSwap(false, true) {
+		b.bgMu.Unlock()
+		return nil
+	}
+	if b.bgCancel != nil {
+		b.bgCancel()
+	}
+	b.bgMu.Unlock()
+
+	b.bgWg.Wait()
+	if b.client != nil {
+		return b.client.Close()
+	}
+	return nil
 }

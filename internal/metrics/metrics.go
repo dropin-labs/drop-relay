@@ -1,9 +1,42 @@
 package metrics
 
 import (
+	"sync/atomic"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
+
+// QueueStats holds a point-in-time snapshot of spool backlog queried during Prometheus scrapes.
+type QueueStats struct {
+	Total     int64
+	Ready     int64
+	Scheduled int64
+}
+
+type queueStatsSource struct {
+	fn func() QueueStats
+}
+
+var activeQueueStats atomic.Pointer[queueStatsSource]
+
+// BindQueueStats registers the live queue-stats callback invoked by Prometheus GaugeFuncs.
+// Replacing the callback is safe and lock-free, avoiding duplicate collector registration panics.
+func BindQueueStats(fn func() QueueStats) {
+	if fn == nil {
+		activeQueueStats.Store(nil)
+		return
+	}
+	activeQueueStats.Store(&queueStatsSource{fn: fn})
+}
+
+func readQueueStats() QueueStats {
+	src := activeQueueStats.Load()
+	if src == nil || src.fn == nil {
+		return QueueStats{}
+	}
+	return src.fn()
+}
 
 var (
 	// IngestedTotal tracks the total number of messages received via HTTP or SMTP.
@@ -46,12 +79,39 @@ var (
 		[]string{"reason"},
 	)
 
-	// QueueDepth tracks current buffer depth.
-	QueueDepth = promauto.NewGauge(
+	// QueueDepth dynamically reports total active messages in the spool buffer (ready + scheduled).
+	QueueDepth = promauto.NewGaugeFunc(
 		prometheus.GaugeOpts{
 			Namespace: "relay",
 			Name:      "queue_depth",
-			Help:      "Current count of messages in the spool buffer.",
+			Help:      "Current total count of active messages in the spool buffer (ready + scheduled).",
+		},
+		func() float64 {
+			return float64(readQueueStats().Total)
+		},
+	)
+
+	// QueueReady dynamically reports immediately dispatchable and in-flight messages.
+	QueueReady = promauto.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Namespace: "relay",
+			Name:      "queue_ready",
+			Help:      "Current count of immediately dispatchable and in-flight messages in the spool buffer.",
+		},
+		func() float64 {
+			return float64(readQueueStats().Ready)
+		},
+	)
+
+	// QueueScheduled dynamically reports future-scheduled and retry-backoff messages.
+	QueueScheduled = promauto.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Namespace: "relay",
+			Name:      "queue_scheduled",
+			Help:      "Current count of future-scheduled and retry-backoff messages in the spool buffer.",
+		},
+		func() float64 {
+			return float64(readQueueStats().Scheduled)
 		},
 	)
 

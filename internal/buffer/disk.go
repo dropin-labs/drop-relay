@@ -786,6 +786,17 @@ func (b *DiskBuffer) ScheduledDepth() int64 {
 	return d
 }
 
+// Stats returns a lock-free O(1) snapshot of active ready and scheduled spool counts.
+func (b *DiskBuffer) Stats(_ context.Context) (QueueStats, error) {
+	ready := b.ReadyDepth()
+	sched := b.ScheduledDepth()
+	return QueueStats{
+		Total:     ready + sched,
+		Ready:     ready,
+		Scheduled: sched,
+	}, nil
+}
+
 // Close shuts down the buffer and waits for the background scheduler goroutine to exit cleanly.
 func (b *DiskBuffer) Close() error {
 	if !b.closed.CompareAndSwap(false, true) {
