@@ -14,7 +14,7 @@
 #   image             Scan the compiled container image
 #
 # Options:
-#   --image <name>    Container image to scan (default: dropinlabs/drop-relay:latest)
+#   --image <name>    Container image to scan (default: ghcr.io/dropin-labs/drop-relay:latest)
 #   --severity <list> Comma-separated severity thresholds (default: HIGH,CRITICAL)
 #   --format <fmt>    Output format: table, json, sarif (default: table)
 #   --exit-code <code> Exit code when vulnerabilities found (default: 1)
@@ -33,7 +33,7 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 TARGET="all"
-IMAGE_NAME="dropinlabs/drop-relay:latest"
+IMAGE_NAME="ghcr.io/dropin-labs/drop-relay:latest"
 SEVERITY="HIGH,CRITICAL"
 FORMAT="table"
 EXIT_CODE="1"

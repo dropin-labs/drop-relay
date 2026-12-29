@@ -3,7 +3,7 @@
 # ==============================================================================
 
 # ── Stage 1: Go Compiler ──────────────────────────────────────────────────────
-FROM golang:alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /src
 
@@ -30,7 +30,7 @@ LABEL org.opencontainers.image.title="drop-relay" \
     org.opencontainers.image.documentation="https://github.com/dropin-labs/drop-relay#readme" \
     org.opencontainers.image.licenses="Apache-2.0"
 
-# Upgrade base packages for CVE remediation and install Postfix, OpenDKIM, Cyrus SASL, and runtime utilities
+# Upgrade base packages for CVE remediation and install Postfix, OpenDKIM, Cyrus SASL (PLAIN/LOGIN), and runtime utilities
 RUN apk upgrade --no-cache && apk add --no-cache \
     postfix \
     postfix-pcre \
@@ -38,14 +38,17 @@ RUN apk upgrade --no-cache && apk add --no-cache \
     opendkim-utils \
     cyrus-sasl \
     cyrus-sasl-login \
-    cyrus-sasl-crammd5 \
-    cyrus-sasl-digestmd5 \
     ca-certificates \
     bash \
     curl \
     gettext \
     openssl \
-    netcat-openbsd
+    netcat-openbsd \
+    su-exec
+
+# Dedicated unprivileged user for the Go ingestion/dispatch daemon
+RUN addgroup -S -g 10001 relay \
+    && adduser -S -D -H -u 10001 -G relay -s /sbin/nologin relay
 
 # Directory scaffold & permissions
 RUN mkdir -p /var/spool/postfix \
@@ -56,6 +59,7 @@ RUN mkdir -p /var/spool/postfix \
     && mkdir -p /etc/sasl2 \
     && mkdir -p /etc/drop-relay \
     && chown -R opendkim:opendkim /var/run/opendkim /etc/opendkim /etc/relay/dkim \
+    && chown -R relay:relay /var/spool/drop-relay \
     && chmod 755 /var/run/opendkim \
     && chmod 750 /etc/opendkim/keys /etc/relay/dkim /var/spool/drop-relay
 

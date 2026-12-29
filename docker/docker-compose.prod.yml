@@ -54,7 +54,6 @@ services:
       - FOWNER
       - FSETID
       - KILL
-      - SYS_CHROOT
     networks:
       - relay-network
     deploy:
