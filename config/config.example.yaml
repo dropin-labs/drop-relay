@@ -16,7 +16,7 @@ submission_host: "127.0.0.1:587"
 dispatcher_concurrency: 6
 smtp_timeout: 30s
 opendkim_addr: "127.0.0.1:8891"
-readyz_check_daemons: false # Set true in container runtime (Dockerfile sets READYZ_CHECK_DAEMONS=true)
+# readyz_check_daemons: true # Defaults true in container runtime (via export-env), false for standalone binary
 
 # ── DKIM Cryptography ─────────────────────────────────────────────────────────
 dkim_selector: "relay"
