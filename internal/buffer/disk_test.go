@@ -476,3 +476,43 @@ func TestDiskBuffer_CorruptFileQuarantined(t *testing.T) {
 		t.Fatalf("expected depth 0 after quarantine + ack, got %d", d)
 	}
 }
+
+func TestDiskBuffer_StatsBreakdown(t *testing.T) {
+	tmpDir := t.TempDir()
+	buf, err := NewDiskBuffer(tmpDir, 10)
+	if err != nil {
+		t.Fatalf("NewDiskBuffer: %v", err)
+	}
+	defer buf.Close()
+
+	ctx := context.Background()
+	if err := buf.Enqueue(ctx, &Message{ID: "ready_1", From: "a@example.com", To: []string{"b@example.com"}}); err != nil {
+		t.Fatalf("enqueue ready_1: %v", err)
+	}
+	if err := buf.Enqueue(ctx, &Message{ID: "sched_1", From: "a@example.com", To: []string{"b@example.com"}, SendAt: time.Now().UTC().Add(1 * time.Hour)}); err != nil {
+		t.Fatalf("enqueue sched_1: %v", err)
+	}
+
+	st, err := buf.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if st.Total != 2 || st.Ready != 1 || st.Scheduled != 1 {
+		t.Fatalf("expected {Total:2 Ready:1 Scheduled:1}, got %+v", st)
+	}
+
+	msg, err := buf.Dequeue(ctx)
+	if err != nil {
+		t.Fatalf("Dequeue: %v", err)
+	}
+	_ = buf.Ack(ctx, msg.ID)
+	_ = buf.Ack(ctx, "sched_1")
+
+	st, err = buf.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats after drain: %v", err)
+	}
+	if st.Total != 0 || st.Ready != 0 || st.Scheduled != 0 {
+		t.Fatalf("expected all-zero stats after drain, got %+v", st)
+	}
+}

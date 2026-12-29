@@ -4,9 +4,9 @@
 # ==============================================================================
 set -euo pipefail
 
-# Direct sub-command passthrough (e.g. 'generate-dkim', 'version', or shell execution)
+# Direct sub-command passthrough (e.g. 'generate-dkim', 'export-env', 'version', or shell execution)
 if [[ $# -gt 0 && "$1" != "serve" ]]; then
-    if [[ "$1" == "generate-dkim" || "$1" == "version" ]]; then
+    if [[ "$1" == "generate-dkim" || "$1" == "export-env" || "$1" == "version" ]]; then
         exec /usr/local/bin/relay "$@"
     elif [[ "$1" == "relay" ]]; then
         shift
@@ -26,15 +26,41 @@ echo "======================================================================"
 echo "                   DROP-RELAY RUNTIME SUPERVISOR                     "
 echo "======================================================================"
 
-# ── 1. Resolve Identity & Network Context ─────────────────────────────────────
-export RELAY_DOMAIN="${RELAY_DOMAIN:-example.com}"
-export RELAY_HOSTNAME="${RELAY_HOSTNAME:-mail.${RELAY_DOMAIN}}"
-export RELAY_PORT_HTTP="${RELAY_PORT_HTTP:-8080}"
-export SMTP_USER="${SMTP_USER:-relay_user}"
-export DKIM_SELECTOR="${DKIM_SELECTOR:-relay}"
-export MAX_MESSAGE_SIZE="${MAX_MESSAGE_SIZE:-26214400}"
+# ── 1. Hydrate Docker Secrets First (Secrets & Env override YAML) ─────────────
+if [[ -z "${SMTP_PASS:-}" ]] && [[ -f "/run/secrets/smtp_pass" ]]; then
+    SMTP_PASS=$(tr -d '\n\r' < /run/secrets/smtp_pass)
+    export SMTP_PASS
+fi
+if [[ -z "${RELAY_INTEGRITY_SECRET:-}" ]] && [[ -f "/run/secrets/relay_integrity_secret" ]]; then
+    RELAY_INTEGRITY_SECRET=$(tr -d '\n\r' < /run/secrets/relay_integrity_secret)
+    export RELAY_INTEGRITY_SECRET
+fi
+if [[ -z "${RELAY_API_KEY:-}" ]] && [[ -f "/run/secrets/relay_api_key" ]]; then
+    RELAY_API_KEY=$(tr -d '\n\r' < /run/secrets/relay_api_key)
+    export RELAY_API_KEY
+fi
+
+# ── 2. Unified Configuration Hydration & Fail-Fast Validation (YAML + Env) ────
+if [[ -z "${RELAY_CONFIG:-}" ]]; then
+    if [[ -f "/etc/drop-relay/config.yaml" ]]; then
+        RELAY_CONFIG="/etc/drop-relay/config.yaml"
+    elif [[ -f "config/config.yaml" ]]; then
+        RELAY_CONFIG="config/config.yaml"
+    fi
+fi
+
+EXPORT_ARGS=()
+if [[ -n "${RELAY_CONFIG:-}" ]]; then
+    echo "[INFO] Loading unified configuration from ${RELAY_CONFIG} (env overrides YAML)..."
+    EXPORT_ARGS=(-config "$RELAY_CONFIG")
+fi
+# Capture stdout before eval so set -e aborts immediately on invalid config/YAML.
+EXPORTED_ENV=$(/usr/local/bin/relay export-env "${EXPORT_ARGS[@]}")
+eval "$EXPORTED_ENV"
+unset EXPORTED_ENV
+
+# Postfix-specific tuning variables (not owned by Go config.Config)
 export SMTP_TLS_LOGLEVEL="${SMTP_TLS_LOGLEVEL:-1}"
-export BUFFER_TYPE="${BUFFER_TYPE:-disk}"
 export DESTINATION_CONCURRENCY_LIMIT="${DESTINATION_CONCURRENCY_LIMIT:-5}"
 export DESTINATION_RATE_DELAY="${DESTINATION_RATE_DELAY:-0s}"
 if [[ -z "${DESTINATION_FAILED_COHORT_LIMIT:-}" ]]; then
@@ -57,33 +83,6 @@ if [[ -z "${SMTP_TLS_SECURITY_LEVEL:-}" ]]; then
     fi
 else
     export SMTP_TLS_SECURITY_LEVEL
-fi
-
-# ── 2. Resolve Credentials & Secrets ──────────────────────────────────────────
-if [[ -z "${SMTP_PASS:-}" ]]; then
-    if [[ -f "/run/secrets/smtp_pass" ]]; then
-        SMTP_PASS=$(tr -d '\n\r' < /run/secrets/smtp_pass)
-    else
-        SMTP_PASS=$(openssl rand -hex 16)
-        echo "[INFO] Generated ephemeral submission password (redacted from logs)."
-    fi
-fi
-export SMTP_PASS
-
-if [[ -z "${RELAY_INTEGRITY_SECRET:-}" ]]; then
-    if [[ -f "/run/secrets/relay_integrity_secret" ]]; then
-        RELAY_INTEGRITY_SECRET=$(tr -d '\n\r' < /run/secrets/relay_integrity_secret)
-    else
-        RELAY_INTEGRITY_SECRET=$(openssl rand -hex 32)
-    fi
-fi
-export RELAY_INTEGRITY_SECRET
-
-if [[ -z "${RELAY_API_KEY:-}" ]]; then
-    if [[ -f "/run/secrets/relay_api_key" ]]; then
-        RELAY_API_KEY=$(tr -d '\n\r' < /run/secrets/relay_api_key)
-        export RELAY_API_KEY
-    fi
 fi
 
 # ── 3. Resolve or Generate TLS Certificates ───────────────────────────────────
@@ -318,7 +317,7 @@ echo "[INFO] Starting Postfix MTA master..."
 postfix start
 
 echo "[INFO] Starting drop-relay Ingestion & Buffer Daemon..."
-/usr/local/bin/relay &
+/usr/local/bin/relay -no-config-file &
 RELAY_PID=$!
 
 SHUTTING_DOWN=0

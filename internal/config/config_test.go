@@ -1,6 +1,9 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -103,5 +106,124 @@ func TestConfig_EnvOverrides(t *testing.T) {
 	}
 	if !cfg.ReadyzCheckDaemons {
 		t.Errorf("Expected ReadyzCheckDaemons true")
+	}
+}
+
+func TestConfig_FailFastInvalidEnvVars(t *testing.T) {
+	cases := []struct {
+		name string
+		env  string
+		val  string
+	}{
+		{"port_non_int", "RELAY_PORT_HTTP", "abc"},
+		{"port_zero", "RELAY_PORT_HTTP", "0"},
+		{"port_too_high", "RELAY_PORT_HTTP", "70000"},
+		{"allow_insecure_bad_bool", "ALLOW_INSECURE_NO_AUTH", "maybe"},
+		{"tls_insecure_bad_bool", "SUBMISSION_TLS_INSECURE", "notabool"},
+		{"concurrency_zero", "DISPATCHER_CONCURRENCY", "0"},
+		{"concurrency_non_int", "DISPATCHER_CONCURRENCY", "six"},
+		{"smtp_timeout_bad_dur", "SMTP_TIMEOUT", "30seconds"},
+		{"smtp_timeout_negative", "SMTP_TIMEOUT", "-5s"},
+		{"readyz_bad_bool", "READYZ_CHECK_DAEMONS", "yesplease"},
+		{"max_msg_size_zero", "MAX_MESSAGE_SIZE", "0"},
+		{"max_msg_size_non_int", "MAX_MESSAGE_SIZE", "25MB"},
+		{"buffer_cap_negative", "BUFFER_CAPACITY", "-10"},
+		{"scheduled_cap_zero", "SCHEDULED_CAPACITY", "0"},
+		{"max_attempts_zero", "MAX_DELIVERY_ATTEMPTS", "0"},
+		{"schedule_horizon_bad", "MAX_SCHEDULE_HORIZON", "30days"},
+		{"schedule_horizon_zero", "MAX_SCHEDULE_HORIZON", "0s"},
+		{"buffer_type_invalid", "BUFFER_TYPE", "kafka_invalid"},
+		{"log_level_invalid", "LOG_LEVEL", "verbose"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.env, tc.val)
+			if _, err := Load(""); err == nil {
+				t.Fatalf("expected Load to fail fast for %s=%q, but succeeded", tc.env, tc.val)
+			}
+		})
+	}
+}
+
+func TestConfig_FailFastInvalidYAML(t *testing.T) {
+	yamlContent := `
+domain: "acme.org"
+port_http: 0
+buffer_capacity: -5
+`
+	path := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(path, []byte(yamlContent), 0600); err != nil {
+		t.Fatalf("write bad.yaml: %v", err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatalf("expected Load to fail fast on invalid YAML bounds")
+	}
+}
+
+func TestConfig_YAMLPrecedenceAndShellExports(t *testing.T) {
+	yamlContent := `
+domain: "tenant.example"
+api_key: "yaml_key_with_'quote'_and_$var"
+smtp_user: "yaml_user"
+smtp_pass: "yaml_pass_123"
+buffer_type: "memory"
+dispatcher_concurrency: 9
+smtp_timeout: 45s
+spool_dir: "/var/spool/custom"
+`
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(yamlContent), 0600); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+
+	// Environment variable overrides YAML
+	t.Setenv("SMTP_USER", "env_override_user")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load(yaml) failed: %v", err)
+	}
+	if cfg.Domain != "tenant.example" || cfg.Hostname != "mail.tenant.example" {
+		t.Fatalf("unexpected domain/hostname: %s / %s", cfg.Domain, cfg.Hostname)
+	}
+	if cfg.SMTPUser != "env_override_user" {
+		t.Fatalf("expected env override for SMTPUser, got %q", cfg.SMTPUser)
+	}
+	if cfg.SMTPPass != "yaml_pass_123" || cfg.SMTPPassGenerated {
+		t.Fatalf("expected YAML smtp_pass without generated flag, got %q (gen=%v)", cfg.SMTPPass, cfg.SMTPPassGenerated)
+	}
+	if cfg.SubmissionTLSInsecureSet {
+		t.Fatalf("expected SubmissionTLSInsecureSet=false when omitted from YAML and env")
+	}
+
+	exports := cfg.FormatShellExports()
+	// Single quotes must be escaped safely; unset SUBMISSION_TLS_INSECURE must NOT be emitted
+	if !strings.Contains(exports, `export RELAY_API_KEY='yaml_key_with_'\''quote'\''_and_$var'`) {
+		t.Fatalf("expected safely escaped RELAY_API_KEY in exports:\n%s", exports)
+	}
+	if !strings.Contains(exports, "export SMTP_PASS='yaml_pass_123'") {
+		t.Fatalf("expected SMTP_PASS in exports:\n%s", exports)
+	}
+	if strings.Contains(exports, "SUBMISSION_TLS_INSECURE") {
+		t.Fatalf("expected unset SUBMISSION_TLS_INSECURE to be omitted from exports:\n%s", exports)
+	}
+
+	// Explicit submission_tls_insecure in YAML must set SubmissionTLSInsecureSet and be exported
+	yamlWithTLS := yamlContent + "\nsubmission_tls_insecure: false\n"
+	path2 := filepath.Join(t.TempDir(), "config_tls.yaml")
+	if err := os.WriteFile(path2, []byte(yamlWithTLS), 0600); err != nil {
+		t.Fatalf("write config_tls.yaml: %v", err)
+	}
+	cfg2, err := Load(path2)
+	if err != nil {
+		t.Fatalf("Load(config_tls.yaml) failed: %v", err)
+	}
+	if !cfg2.SubmissionTLSInsecureSet || cfg2.SubmissionTLSInsecure {
+		t.Fatalf("expected SubmissionTLSInsecureSet=true, SubmissionTLSInsecure=false; got set=%v val=%v",
+			cfg2.SubmissionTLSInsecureSet, cfg2.SubmissionTLSInsecure)
+	}
+	if !strings.Contains(cfg2.FormatShellExports(), "export SUBMISSION_TLS_INSECURE='false'") {
+		t.Fatalf("expected explicit SUBMISSION_TLS_INSECURE='false' in exports")
 	}
 }

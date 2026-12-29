@@ -87,6 +87,31 @@ func NewServer(cfg *config.Config, buf buffer.Buffer) *Server {
 		mux:    mux,
 	}
 
+	metrics.BindQueueStats(func() metrics.QueueStats {
+		if buf == nil {
+			return metrics.QueueStats{}
+		}
+		if sp, ok := buf.(buffer.StatsProvider); ok {
+			st, err := sp.Stats(context.Background())
+			if err != nil {
+				return metrics.QueueStats{}
+			}
+			return metrics.QueueStats{
+				Total:     st.Total,
+				Ready:     st.Ready,
+				Scheduled: st.Scheduled,
+			}
+		}
+		d, err := buf.Depth(context.Background())
+		if err != nil {
+			return metrics.QueueStats{}
+		}
+		return metrics.QueueStats{
+			Total: d,
+			Ready: d,
+		}
+	})
+
 	mux.HandleFunc("POST /v1/send", s.authMiddleware(s.handleSend))
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
@@ -330,7 +355,6 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	metrics.IngestedTotal.WithLabelValues("http", "accepted").Inc()
-	metrics.QueueDepth.Inc()
 
 	status := "queued"
 	var respSendAt *time.Time
@@ -355,8 +379,6 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusServiceUnavailable, "Spool buffer unavailable: "+err.Error())
 		return
 	}
-
-	metrics.QueueDepth.Set(float64(depth))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

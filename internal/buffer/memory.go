@@ -27,6 +27,8 @@ type MemoryBuffer struct {
 	scheduledCapacity int
 	maxAttempts       int
 	closed            atomic.Bool
+	readyDepth        atomic.Int64
+	scheduledDepth    atomic.Int64
 	stopCh            chan struct{}
 	sendWg            sync.WaitGroup
 	timersMu          sync.Mutex
@@ -82,14 +84,18 @@ func (b *MemoryBuffer) Enqueue(ctx context.Context, msg *Message) error {
 		return b.schedule(msg)
 	}
 
+	b.readyDepth.Add(1)
 	select {
 	case <-ctx.Done():
+		b.readyDepth.Add(-1)
 		return ctx.Err()
 	case <-b.stopCh:
+		b.readyDepth.Add(-1)
 		return ErrBufferClosed
 	case b.queue <- msg:
 		return nil
 	default:
+		b.readyDepth.Add(-1)
 		return ErrBufferFull
 	}
 }
@@ -113,18 +119,26 @@ func (b *MemoryBuffer) schedule(msg *Message) error {
 		return ErrBufferFull
 	}
 
-	timer := time.AfterFunc(delay, func() {
+	if prev, ok := b.timers[msg.ID]; ok {
+		prev.Stop()
+	}
+
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		b.timersMu.Lock()
+		if cur, ok := b.timers[msg.ID]; !ok || cur != timer {
+			b.timersMu.Unlock()
+			return
+		}
 		delete(b.timers, msg.ID)
+		b.scheduledDepth.Store(int64(len(b.timers)))
 		b.timersMu.Unlock()
 
 		b.sendQueue(msg)
 	})
 
-	if prev, ok := b.timers[msg.ID]; ok {
-		prev.Stop()
-	}
 	b.timers[msg.ID] = timer
+	b.scheduledDepth.Store(int64(len(b.timers)))
 	return nil
 }
 
@@ -138,8 +152,10 @@ func (b *MemoryBuffer) sendQueue(msg *Message) bool {
 	b.mu.RUnlock()
 	defer b.sendWg.Done()
 
+	b.readyDepth.Add(1)
 	select {
 	case <-b.stopCh:
+		b.readyDepth.Add(-1)
 		return false
 	case b.queue <- msg:
 		return true
@@ -187,12 +203,16 @@ func (b *MemoryBuffer) Ack(_ context.Context, id string) error {
 	if t, ok := b.timers[id]; ok {
 		t.Stop()
 		delete(b.timers, id)
+		b.scheduledDepth.Store(int64(len(b.timers)))
 	}
 	b.timersMu.Unlock()
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	delete(b.inFlight, id)
+	if _, ok := b.inFlight[id]; ok {
+		delete(b.inFlight, id)
+		b.readyDepth.Add(-1)
+	}
+	b.mu.Unlock()
 	return nil
 }
 
@@ -203,6 +223,7 @@ func (b *MemoryBuffer) Nack(_ context.Context, id string, err error) error {
 	msg, exists := b.inFlight[id]
 	if exists {
 		delete(b.inFlight, id)
+		b.readyDepth.Add(-1)
 	}
 	b.mu.Unlock()
 
@@ -235,25 +256,50 @@ func (b *MemoryBuffer) Nack(_ context.Context, id string, err error) error {
 		b.timersMu.Unlock()
 		return ErrBufferClosed
 	}
-	timer := time.AfterFunc(backoff, func() {
+	if prev, ok := b.timers[msg.ID]; ok {
+		prev.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(backoff, func() {
 		b.timersMu.Lock()
+		if cur, ok := b.timers[msg.ID]; !ok || cur != timer {
+			b.timersMu.Unlock()
+			return
+		}
 		delete(b.timers, msg.ID)
+		b.scheduledDepth.Store(int64(len(b.timers)))
 		b.timersMu.Unlock()
 
 		b.sendQueue(msg)
 	})
-	if prev, ok := b.timers[msg.ID]; ok {
-		prev.Stop()
-	}
 	b.timers[msg.ID] = timer
+	b.scheduledDepth.Store(int64(len(b.timers)))
 	b.timersMu.Unlock()
 
 	return nil
 }
 
-// Depth returns the current number of queued messages waiting for dispatch.
-func (b *MemoryBuffer) Depth(_ context.Context) (int64, error) {
-	return int64(len(b.queue)), nil
+// Depth returns the total active count of messages in the buffer (ready + scheduled).
+func (b *MemoryBuffer) Depth(ctx context.Context) (int64, error) {
+	st, err := b.Stats(ctx)
+	return st.Total, err
+}
+
+// Stats returns a lock-free O(1) snapshot of active ready and scheduled counts.
+func (b *MemoryBuffer) Stats(_ context.Context) (QueueStats, error) {
+	ready := b.readyDepth.Load()
+	if ready < 0 {
+		ready = 0
+	}
+	sched := b.scheduledDepth.Load()
+	if sched < 0 {
+		sched = 0
+	}
+	return QueueStats{
+		Total:     ready + sched,
+		Ready:     ready,
+		Scheduled: sched,
+	}, nil
 }
 
 // Close shuts down the buffer cleanly.
@@ -270,6 +316,7 @@ func (b *MemoryBuffer) Close() error {
 		t.Stop()
 	}
 	b.timers = make(map[string]*time.Timer)
+	b.scheduledDepth.Store(0)
 	b.timersMu.Unlock()
 	b.mu.Unlock()
 

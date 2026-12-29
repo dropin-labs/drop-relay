@@ -385,6 +385,14 @@ if echo "$METRICS_DATA" | grep -q 'relay_messages_ingested_total{channel="http",
 else
     fail "Prometheus metric for unauthorized attempts not tracked."
 fi
+
+if echo "$METRICS_DATA" | grep -q '^relay_queue_depth ' && \
+   echo "$METRICS_DATA" | grep -q '^relay_queue_ready ' && \
+   echo "$METRICS_DATA" | grep -q '^relay_queue_scheduled '; then
+    pass "Self-updating queue gauges present: relay_queue_depth, relay_queue_ready, relay_queue_scheduled"
+else
+    fail "Prometheus self-updating queue gauges missing from /metrics."
+fi
 echo ""
 
 # ── 8. Graceful Shutdown ──────────────────────────────────────────────────────

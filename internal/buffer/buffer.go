@@ -70,12 +70,26 @@ type Message struct {
 	EnqueuedAt time.Time         `json:"enqueued_at"`
 }
 
+// QueueStats reports a point-in-time snapshot of active (non-acked, non-dead-lettered) spool backlog.
+type QueueStats struct {
+	Total     int64 // Total active messages: Ready + Scheduled
+	Ready     int64 // Immediately dispatchable + in-flight messages
+	Scheduled int64 // Future-scheduled + retry-backoff messages
+}
+
+// StatsProvider is optionally implemented by buffers that expose a breakdown of ready vs.
+// scheduled backlog without blocking Prometheus /metrics scrapes on network I/O.
+type StatsProvider interface {
+	Stats(ctx context.Context) (QueueStats, error)
+}
+
 // Buffer defines the contract for email spooling and backpressure control.
 type Buffer interface {
 	Enqueue(ctx context.Context, msg *Message) error
 	Dequeue(ctx context.Context) (*Message, error)
 	Ack(ctx context.Context, id string) error
 	Nack(ctx context.Context, id string, err error) error
+	// Depth returns the total active (undelivered, non-dead-lettered) message count (Ready + Scheduled).
 	Depth(ctx context.Context) (int64, error)
 	Close() error
 }

@@ -22,8 +22,9 @@ type Config struct {
 	AllowInsecureNoAuth bool   `yaml:"allow_insecure_no_auth"`
 
 	// Submission Authentication (Port 587)
-	SMTPUser string `yaml:"smtp_user"`
-	SMTPPass string `yaml:"smtp_pass"`
+	SMTPUser          string `yaml:"smtp_user"`
+	SMTPPass          string `yaml:"smtp_pass"`
+	SMTPPassGenerated bool   `yaml:"-"`
 
 	// Submission Target for local relay dispatcher
 	SubmissionHost           string        `yaml:"submission_host"`
@@ -74,12 +75,18 @@ type Config struct {
 // Load loads the configuration from environment variables and an optional YAML config file path.
 // Precedence: Defaults -> YAML file -> Environment variables.
 func Load(configPath string) (*Config, error) {
+	return LoadWithOptions(configPath, false)
+}
+
+// LoadWithOptions loads configuration with control over whether the default config/config.yaml
+// file is auto-discovered when configPath is empty (used by container entrypoint after export-env).
+func LoadWithOptions(configPath string, skipDefaultYAML bool) (*Config, error) {
 	cfg := &Config{
-		Domain:               "example.com",
-		Hostname:             "mail.example.com",
-		PortHTTP:             8080,
-		APIKey:               "",
-		AllowInsecureNoAuth:  false,
+		Domain:                "example.com",
+		Hostname:              "mail.example.com",
+		PortHTTP:              8080,
+		APIKey:                "",
+		AllowInsecureNoAuth:   false,
 		SMTPUser:              "relay_user",
 		SMTPPass:              "",
 		SubmissionHost:        "127.0.0.1:587",
@@ -87,180 +94,188 @@ func Load(configPath string) (*Config, error) {
 		SMTPTimeout:           30 * time.Second,
 		OpenDKIMAddr:          "127.0.0.1:8891",
 		ReadyzCheckDaemons:    false,
-		DKIMSelector:         "relay",
-		DKIMKeyPath:          "/etc/opendkim/keys/relay.private",
-		InboundWebhookURL:    "",
-		RelayIntegritySecret: "",
-		UpstreamSmartHost:    "",
-		UpstreamAuthUser:     "",
-		UpstreamAuthPass:     "",
-		TLSCertPath:          "",
-		TLSKeyPath:           "",
-		MaxMessageSize:       26214400, // 25 MB
-		BufferType:           "disk",
-		BufferCapacity:       10000,
-		ScheduledCapacity:    10000,
-		MaxDeliveryAttempts:  5,
-		MaxScheduleHorizon:   30 * 24 * time.Hour,
-		SpoolDir:             "/var/spool/drop-relay",
-		RedisURL:             "redis://127.0.0.1:6379",
-		RedisStream:          "drop_relay_spool",
-		RedisGroup:           "relay_workers",
-		LogLevel:             "info",
+		DKIMSelector:          "relay",
+		DKIMKeyPath:           "/etc/opendkim/keys/relay.private",
+		InboundWebhookURL:     "",
+		RelayIntegritySecret:  "",
+		UpstreamSmartHost:     "",
+		UpstreamAuthUser:      "",
+		UpstreamAuthPass:      "",
+		TLSCertPath:           "",
+		TLSKeyPath:            "",
+		MaxMessageSize:        26214400, // 25 MB
+		BufferType:            "disk",
+		BufferCapacity:        10000,
+		ScheduledCapacity:     10000,
+		MaxDeliveryAttempts:   5,
+		MaxScheduleHorizon:    30 * 24 * time.Hour,
+		SpoolDir:              "/var/spool/drop-relay",
+		RedisURL:              "redis://127.0.0.1:6379",
+		RedisStream:           "drop_relay_spool",
+		RedisGroup:            "relay_workers",
+		LogLevel:              "info",
 	}
 
-	// 1. Load YAML file if exists
+	// 1. Load YAML file if explicitly specified or auto-discovered
 	if configPath != "" {
 		if err := loadYAML(configPath, cfg); err != nil {
 			return nil, fmt.Errorf("failed to parse config file: %w", err)
 		}
-	} else if _, err := os.Stat("config/config.yaml"); err == nil {
-		if err := loadYAML("config/config.yaml", cfg); err != nil {
-			return nil, fmt.Errorf("failed to parse default config.yaml: %w", err)
+	} else if !skipDefaultYAML {
+		if _, err := os.Stat("config/config.yaml"); err == nil {
+			if err := loadYAML("config/config.yaml", cfg); err != nil {
+				return nil, fmt.Errorf("failed to parse default config.yaml: %w", err)
+			}
 		}
 	}
 
-	// 2. Override from Environment Variables
-	if v := os.Getenv("RELAY_DOMAIN"); v != "" {
-		cfg.Domain = strings.TrimSpace(v)
+	// 2. Override from Environment Variables (fail-fast on malformed numeric, bool, or duration values)
+	if v := strings.TrimSpace(os.Getenv("RELAY_DOMAIN")); v != "" {
+		cfg.Domain = v
 	}
-	if v := os.Getenv("RELAY_HOSTNAME"); v != "" {
-		cfg.Hostname = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("RELAY_HOSTNAME")); v != "" {
+		cfg.Hostname = v
 	} else if cfg.Hostname == "mail.example.com" && cfg.Domain != "example.com" {
 		cfg.Hostname = "mail." + cfg.Domain
 	}
 
-	if v := os.Getenv("RELAY_PORT_HTTP"); v != "" {
-		if p, err := strconv.Atoi(v); err == nil && p > 0 {
-			cfg.PortHTTP = p
-		}
+	if v, ok, err := parseEnvInt("RELAY_PORT_HTTP", 1, 65535); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.PortHTTP = v
 	}
-	if v := os.Getenv("RELAY_API_KEY"); v != "" {
-		cfg.APIKey = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("RELAY_API_KEY")); v != "" {
+		cfg.APIKey = v
 	}
-	if v := os.Getenv("ALLOW_INSECURE_NO_AUTH"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			cfg.AllowInsecureNoAuth = b
-		}
-	}
-
-	if v := os.Getenv("SMTP_USER"); v != "" {
-		cfg.SMTPUser = strings.TrimSpace(v)
-	}
-	if v := os.Getenv("SMTP_PASS"); v != "" {
-		cfg.SMTPPass = strings.TrimSpace(v)
-	}
-	if v := os.Getenv("SUBMISSION_HOST"); v != "" {
-		cfg.SubmissionHost = strings.TrimSpace(v)
-	}
-	if v := os.Getenv("SUBMISSION_TLS_INSECURE"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			cfg.SubmissionTLSInsecure = b
-			cfg.SubmissionTLSInsecureSet = true
-		}
-	}
-	if v := os.Getenv("DISPATCHER_CONCURRENCY"); v != "" {
-		if c, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && c > 0 {
-			cfg.DispatcherConcurrency = c
-		}
-	}
-	if v := os.Getenv("SMTP_TIMEOUT"); v != "" {
-		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d > 0 {
-			cfg.SMTPTimeout = d
-		}
-	}
-	if v := os.Getenv("OPENDKIM_ADDR"); v != "" {
-		cfg.OpenDKIMAddr = strings.TrimSpace(v)
-	}
-	if v := os.Getenv("READYZ_CHECK_DAEMONS"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			cfg.ReadyzCheckDaemons = b
-		}
+	if v, ok, err := parseEnvBool("ALLOW_INSECURE_NO_AUTH"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.AllowInsecureNoAuth = v
 	}
 
-	if v := os.Getenv("DKIM_SELECTOR"); v != "" {
-		cfg.DKIMSelector = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("SMTP_USER")); v != "" {
+		cfg.SMTPUser = v
 	}
-	if v := os.Getenv("DKIM_KEY_PATH"); v != "" {
-		cfg.DKIMKeyPath = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("SMTP_PASS")); v != "" {
+		cfg.SMTPPass = v
 	}
-
-	if v := os.Getenv("INBOUND_WEBHOOK_URL"); v != "" {
-		cfg.InboundWebhookURL = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("SUBMISSION_HOST")); v != "" {
+		cfg.SubmissionHost = v
 	}
-	if v := os.Getenv("RELAY_INTEGRITY_SECRET"); v != "" {
-		cfg.RelayIntegritySecret = strings.TrimSpace(v)
+	if v, ok, err := parseEnvBool("SUBMISSION_TLS_INSECURE"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.SubmissionTLSInsecure = v
+		cfg.SubmissionTLSInsecureSet = true
 	}
-
-	if v := os.Getenv("UPSTREAM_SMART_HOST"); v != "" {
-		cfg.UpstreamSmartHost = strings.TrimSpace(v)
+	if v, ok, err := parseEnvInt("DISPATCHER_CONCURRENCY", 1, 0); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.DispatcherConcurrency = v
 	}
-	if v := os.Getenv("UPSTREAM_AUTH_USER"); v != "" {
-		cfg.UpstreamAuthUser = strings.TrimSpace(v)
+	if v, ok, err := parseEnvDuration("SMTP_TIMEOUT"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.SMTPTimeout = v
 	}
-	if v := os.Getenv("UPSTREAM_AUTH_PASS"); v != "" {
-		cfg.UpstreamAuthPass = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("OPENDKIM_ADDR")); v != "" {
+		cfg.OpenDKIMAddr = v
 	}
-
-	if v := os.Getenv("TLS_CERT_PATH"); v != "" {
-		cfg.TLSCertPath = strings.TrimSpace(v)
-	}
-	if v := os.Getenv("TLS_KEY_PATH"); v != "" {
-		cfg.TLSKeyPath = strings.TrimSpace(v)
-	}
-
-	if v := os.Getenv("MAX_MESSAGE_SIZE"); v != "" {
-		if s, err := strconv.ParseInt(v, 10, 64); err == nil && s > 0 {
-			cfg.MaxMessageSize = s
-		}
+	if v, ok, err := parseEnvBool("READYZ_CHECK_DAEMONS"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.ReadyzCheckDaemons = v
 	}
 
-	if v := os.Getenv("BUFFER_TYPE"); v != "" {
-		cfg.BufferType = strings.ToLower(strings.TrimSpace(v))
+	if v := strings.TrimSpace(os.Getenv("DKIM_SELECTOR")); v != "" {
+		cfg.DKIMSelector = v
 	}
-	if v := os.Getenv("BUFFER_CAPACITY"); v != "" {
-		if c, err := strconv.Atoi(v); err == nil && c > 0 {
-			cfg.BufferCapacity = c
-		}
-	}
-	if v := os.Getenv("SCHEDULED_CAPACITY"); v != "" {
-		if c, err := strconv.Atoi(v); err == nil && c > 0 {
-			cfg.ScheduledCapacity = c
-		}
-	}
-	if v := os.Getenv("MAX_DELIVERY_ATTEMPTS"); v != "" {
-		if a, err := strconv.Atoi(v); err == nil && a > 0 {
-			cfg.MaxDeliveryAttempts = a
-		}
-	}
-	if v := os.Getenv("MAX_SCHEDULE_HORIZON"); v != "" {
-		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d > 0 {
-			cfg.MaxScheduleHorizon = d
-		}
-	}
-	if v := os.Getenv("RELAY_SPOOL_DIR"); v != "" {
-		cfg.SpoolDir = strings.TrimSpace(v)
-	} else if v := os.Getenv("SPOOL_DIR"); v != "" {
-		cfg.SpoolDir = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("DKIM_KEY_PATH")); v != "" {
+		cfg.DKIMKeyPath = v
 	}
 
-	if v := os.Getenv("REDIS_URL"); v != "" {
-		cfg.RedisURL = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("INBOUND_WEBHOOK_URL")); v != "" {
+		cfg.InboundWebhookURL = v
 	}
-	if v := os.Getenv("REDIS_STREAM"); v != "" {
-		cfg.RedisStream = strings.TrimSpace(v)
-	}
-	if v := os.Getenv("REDIS_GROUP"); v != "" {
-		cfg.RedisGroup = strings.TrimSpace(v)
+	if v := strings.TrimSpace(os.Getenv("RELAY_INTEGRITY_SECRET")); v != "" {
+		cfg.RelayIntegritySecret = v
 	}
 
-	if v := os.Getenv("LOG_LEVEL"); v != "" {
-		cfg.LogLevel = strings.ToLower(strings.TrimSpace(v))
+	if v := strings.TrimSpace(os.Getenv("UPSTREAM_SMART_HOST")); v != "" {
+		cfg.UpstreamSmartHost = v
+	}
+	if v := strings.TrimSpace(os.Getenv("UPSTREAM_AUTH_USER")); v != "" {
+		cfg.UpstreamAuthUser = v
+	}
+	if v := strings.TrimSpace(os.Getenv("UPSTREAM_AUTH_PASS")); v != "" {
+		cfg.UpstreamAuthPass = v
 	}
 
-	// 3. Fallbacks and defaults generation
+	if v := strings.TrimSpace(os.Getenv("TLS_CERT_PATH")); v != "" {
+		cfg.TLSCertPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TLS_KEY_PATH")); v != "" {
+		cfg.TLSKeyPath = v
+	}
+
+	if v, ok, err := parseEnvInt64("MAX_MESSAGE_SIZE", 1); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.MaxMessageSize = v
+	}
+
+	if v := strings.TrimSpace(os.Getenv("BUFFER_TYPE")); v != "" {
+		cfg.BufferType = strings.ToLower(v)
+	}
+	if v, ok, err := parseEnvInt("BUFFER_CAPACITY", 1, 0); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.BufferCapacity = v
+	}
+	if v, ok, err := parseEnvInt("SCHEDULED_CAPACITY", 1, 0); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.ScheduledCapacity = v
+	}
+	if v, ok, err := parseEnvInt("MAX_DELIVERY_ATTEMPTS", 1, 0); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.MaxDeliveryAttempts = v
+	}
+	if v, ok, err := parseEnvDuration("MAX_SCHEDULE_HORIZON"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.MaxScheduleHorizon = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_SPOOL_DIR")); v != "" {
+		cfg.SpoolDir = v
+	} else if v := strings.TrimSpace(os.Getenv("SPOOL_DIR")); v != "" {
+		cfg.SpoolDir = v
+	}
+
+	if v := strings.TrimSpace(os.Getenv("REDIS_URL")); v != "" {
+		cfg.RedisURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("REDIS_STREAM")); v != "" {
+		cfg.RedisStream = v
+	}
+	if v := strings.TrimSpace(os.Getenv("REDIS_GROUP")); v != "" {
+		cfg.RedisGroup = v
+	}
+
+	if v := strings.TrimSpace(os.Getenv("LOG_LEVEL")); v != "" {
+		cfg.LogLevel = strings.ToLower(v)
+	}
+
+	// 3. Normalize and validate complete configuration before applying secret defaults
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+
+	// 4. Fallbacks and ephemeral secrets generation
 	if cfg.SMTPPass == "" {
 		cfg.SMTPPass = generateRandomHex(16)
+		cfg.SMTPPassGenerated = true
 	}
 	if cfg.RelayIntegritySecret == "" {
 		cfg.RelayIntegritySecret = generateRandomHex(32)
@@ -269,12 +284,200 @@ func Load(configPath string) (*Config, error) {
 	return cfg, nil
 }
 
+// Validate enforces invariants on the merged YAML + environment configuration.
+func (c *Config) Validate() error {
+	c.Domain = strings.TrimSpace(c.Domain)
+	c.Hostname = strings.TrimSpace(c.Hostname)
+	c.SMTPUser = strings.TrimSpace(c.SMTPUser)
+	c.DKIMSelector = strings.TrimSpace(c.DKIMSelector)
+	c.BufferType = strings.ToLower(strings.TrimSpace(c.BufferType))
+	c.LogLevel = strings.ToLower(strings.TrimSpace(c.LogLevel))
+
+	if c.Domain == "" {
+		return fmt.Errorf("invalid config: domain must not be empty")
+	}
+	if c.Hostname == "" {
+		return fmt.Errorf("invalid config: hostname must not be empty")
+	}
+	if c.SMTPUser == "" {
+		return fmt.Errorf("invalid config: smtp_user must not be empty")
+	}
+	if c.DKIMSelector == "" {
+		return fmt.Errorf("invalid config: dkim_selector must not be empty")
+	}
+	if c.PortHTTP < 1 || c.PortHTTP > 65535 {
+		return fmt.Errorf("invalid RELAY_PORT_HTTP / port_http %d: must be between 1 and 65535", c.PortHTTP)
+	}
+	if c.DispatcherConcurrency <= 0 {
+		return fmt.Errorf("invalid DISPATCHER_CONCURRENCY / dispatcher_concurrency %d: must be > 0", c.DispatcherConcurrency)
+	}
+	if c.SMTPTimeout <= 0 {
+		return fmt.Errorf("invalid SMTP_TIMEOUT / smtp_timeout %s: must be > 0", c.SMTPTimeout)
+	}
+	if c.MaxMessageSize <= 0 {
+		return fmt.Errorf("invalid MAX_MESSAGE_SIZE / max_message_size %d: must be > 0", c.MaxMessageSize)
+	}
+	if c.BufferCapacity <= 0 {
+		return fmt.Errorf("invalid BUFFER_CAPACITY / buffer_capacity %d: must be > 0", c.BufferCapacity)
+	}
+	if c.ScheduledCapacity <= 0 {
+		return fmt.Errorf("invalid SCHEDULED_CAPACITY / scheduled_capacity %d: must be > 0", c.ScheduledCapacity)
+	}
+	if c.MaxDeliveryAttempts <= 0 {
+		return fmt.Errorf("invalid MAX_DELIVERY_ATTEMPTS / max_delivery_attempts %d: must be > 0", c.MaxDeliveryAttempts)
+	}
+	if c.MaxScheduleHorizon <= 0 {
+		return fmt.Errorf("invalid MAX_SCHEDULE_HORIZON / max_schedule_horizon %s: must be > 0", c.MaxScheduleHorizon)
+	}
+	switch c.BufferType {
+	case "disk", "memory", "redis":
+	default:
+		return fmt.Errorf("invalid BUFFER_TYPE / buffer_type %q: must be one of disk, memory, redis", c.BufferType)
+	}
+	switch c.LogLevel {
+	case "debug", "info", "warn", "warning", "error":
+	default:
+		return fmt.Errorf("invalid LOG_LEVEL / log_level %q: must be one of debug, info, warn, error", c.LogLevel)
+	}
+	return nil
+}
+
+// FormatShellExports formats the resolved Config as POSIX-safe single-quoted shell export
+// statements so container entrypoints and Go daemons share one unified configuration source.
+func (c *Config) FormatShellExports() string {
+	var b strings.Builder
+	writeExport := func(key, val string) {
+		b.WriteString("export ")
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(shellQuote(val))
+		b.WriteByte('\n')
+	}
+
+	writeExport("RELAY_DOMAIN", c.Domain)
+	writeExport("RELAY_HOSTNAME", c.Hostname)
+	writeExport("RELAY_PORT_HTTP", strconv.Itoa(c.PortHTTP))
+	writeExport("RELAY_API_KEY", c.APIKey)
+	writeExport("ALLOW_INSECURE_NO_AUTH", strconv.FormatBool(c.AllowInsecureNoAuth))
+	writeExport("SMTP_USER", c.SMTPUser)
+	writeExport("SMTP_PASS", c.SMTPPass)
+	writeExport("SUBMISSION_HOST", c.SubmissionHost)
+	// Only emit SUBMISSION_TLS_INSECURE when explicitly set, preserving automatic loopback
+	// self-signed TLS tolerance when omitted.
+	if c.SubmissionTLSInsecureSet {
+		writeExport("SUBMISSION_TLS_INSECURE", strconv.FormatBool(c.SubmissionTLSInsecure))
+	}
+	writeExport("DISPATCHER_CONCURRENCY", strconv.Itoa(c.DispatcherConcurrency))
+	writeExport("SMTP_TIMEOUT", c.SMTPTimeout.String())
+	writeExport("OPENDKIM_ADDR", c.OpenDKIMAddr)
+	writeExport("READYZ_CHECK_DAEMONS", strconv.FormatBool(c.ReadyzCheckDaemons))
+	writeExport("DKIM_SELECTOR", c.DKIMSelector)
+	writeExport("DKIM_KEY_PATH", c.DKIMKeyPath)
+	writeExport("INBOUND_WEBHOOK_URL", c.InboundWebhookURL)
+	writeExport("RELAY_INTEGRITY_SECRET", c.RelayIntegritySecret)
+	writeExport("UPSTREAM_SMART_HOST", c.UpstreamSmartHost)
+	writeExport("UPSTREAM_AUTH_USER", c.UpstreamAuthUser)
+	writeExport("UPSTREAM_AUTH_PASS", c.UpstreamAuthPass)
+	writeExport("TLS_CERT_PATH", c.TLSCertPath)
+	writeExport("TLS_KEY_PATH", c.TLSKeyPath)
+	writeExport("MAX_MESSAGE_SIZE", strconv.FormatInt(c.MaxMessageSize, 10))
+	writeExport("BUFFER_TYPE", c.BufferType)
+	writeExport("BUFFER_CAPACITY", strconv.Itoa(c.BufferCapacity))
+	writeExport("SCHEDULED_CAPACITY", strconv.Itoa(c.ScheduledCapacity))
+	writeExport("MAX_DELIVERY_ATTEMPTS", strconv.Itoa(c.MaxDeliveryAttempts))
+	writeExport("MAX_SCHEDULE_HORIZON", c.MaxScheduleHorizon.String())
+	writeExport("SPOOL_DIR", c.SpoolDir)
+	writeExport("RELAY_SPOOL_DIR", c.SpoolDir)
+	writeExport("REDIS_URL", c.RedisURL)
+	writeExport("REDIS_STREAM", c.RedisStream)
+	writeExport("REDIS_GROUP", c.RedisGroup)
+	writeExport("LOG_LEVEL", c.LogLevel)
+
+	return b.String()
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func parseEnvInt(name string, minVal, maxVal int) (int, bool, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, false, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s=%q: must be an integer", name, raw)
+	}
+	if v < minVal {
+		return 0, false, fmt.Errorf("invalid %s=%q: must be >= %d", name, raw, minVal)
+	}
+	if maxVal > 0 && v > maxVal {
+		return 0, false, fmt.Errorf("invalid %s=%q: must be <= %d", name, raw, maxVal)
+	}
+	return v, true, nil
+}
+
+func parseEnvInt64(name string, minVal int64) (int64, bool, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, false, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s=%q: must be an integer", name, raw)
+	}
+	if v < minVal {
+		return 0, false, fmt.Errorf("invalid %s=%q: must be >= %d", name, raw, minVal)
+	}
+	return v, true, nil
+}
+
+func parseEnvBool(name string) (bool, bool, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return false, false, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, false, fmt.Errorf("invalid %s=%q: must be a boolean (true/false)", name, raw)
+	}
+	return v, true, nil
+}
+
+func parseEnvDuration(name string) (time.Duration, bool, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, false, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s=%q: must be a valid Go duration (e.g. 30s, 5m, 720h)", name, raw)
+	}
+	if d <= 0 {
+		return 0, false, fmt.Errorf("invalid %s=%q: duration must be > 0", name, raw)
+	}
+	return d, true, nil
+}
+
 func loadYAML(path string, cfg *Config) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	return yaml.Unmarshal(data, cfg)
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return err
+	}
+	var presence struct {
+		SubmissionTLSInsecure *bool `yaml:"submission_tls_insecure"`
+	}
+	if err := yaml.Unmarshal(data, &presence); err != nil {
+		return err
+	}
+	if presence.SubmissionTLSInsecure != nil {
+		cfg.SubmissionTLSInsecureSet = true
+	}
+	return nil
 }
 
 func generateRandomHex(bytesCount int) string {

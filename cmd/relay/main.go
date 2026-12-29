@@ -26,6 +26,9 @@ func main() {
 		case "generate-dkim":
 			runGenerateDKIM(os.Args[2:])
 			return
+		case "export-env":
+			runExportEnv(os.Args[2:])
+			return
 		case "version", "--version", "-v":
 			fmt.Printf("drop-relay v%s\n", Version)
 			return
@@ -37,9 +40,10 @@ func main() {
 
 func runServer() {
 	configPath := flag.String("config", "", "Path to YAML configuration file")
+	noConfigFile := flag.Bool("no-config-file", false, "Skip auto-discovering default config/config.yaml")
 	flag.Parse()
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadWithOptions(*configPath, *noConfigFile)
 	if err != nil {
 		log.Fatalf("[FATAL] Configuration load failed: %v", err)
 	}
@@ -110,6 +114,22 @@ func runServer() {
 	}
 
 	log.Printf("[INFO] drop-relay shutdown complete.")
+}
+
+func runExportEnv(args []string) {
+	fs := flag.NewFlagSet("export-env", flag.ExitOnError)
+	configPath := fs.String("config", "", "Path to YAML configuration file")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[FATAL] Configuration validation failed: %v\n", err)
+		os.Exit(1)
+	}
+	if cfg.SMTPPassGenerated {
+		fmt.Fprintln(os.Stderr, "[INFO] Generated ephemeral submission password (redacted from logs).")
+	}
+	fmt.Print(cfg.FormatShellExports())
 }
 
 func runGenerateDKIM(args []string) {
