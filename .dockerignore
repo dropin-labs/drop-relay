@@ -1,0 +1,23 @@
+# Exclude VCS, CI, local secrets, keys, and build artifacts from Docker build context
+.git
+.github
+.gitignore
+.env
+.env.*
+bin/
+keys/
+spool/
+*.private
+*.key
+*.pem
+*.sarif
+*.log
+coverage*
+docker-compose*.yml
+docker/docker-compose*.yml
+trivy.yaml
+.trivyignore
+README.md
+ARCHITECTURE.md
+SECURITY.md
+CONTRIBUTING.md

@@ -45,8 +45,8 @@ For complete technical specifications, retry backoff equations, and kernel socke
 * **Automated Cryptography**: Automatic 2048-bit RSA DKIM keygen (`relay generate-dkim`), fail-closed signing on `:587` (`tempfail`), loopback-only `TrustedHosts`, unambiguous multi-tenant key discovery (`<selector>._domainkey.<domain>.private`, `<domain>--<selector>.private`, `<domain>.private`, `<selector>.private`), and RFC 4408 chunked DNS TXT formatting.
 * **Submission-Only Header Hygiene**: Dedicated `subcleanup` PCRE filter on `:587` sanitizes internal RFC 1918/loopback `Received` hops via `REPLACE` and strips client `User-Agent`/`X-Mailer` fingerprints without mutating inbound Port 25 mail.
 * **Deliverability Doctor**: Built-in CLI diagnostic tool (`verify-dns.sh`) auditing MX, SPF, HELO SPF, DKIM, DMARC, and FCrDNS PTR records via Google DNS-over-HTTPS (`dns.google`).
-* **Zero-CVE Security Footprint**: Hardened Alpine 3.22 runtime (`apk upgrade --no-cache`) with `cap_drop: [ALL]` and `no-new-privileges:true`, continuously audited via Aqua Security Trivy.
-* **Native Telemetry**: Prometheus metrics exporter (`/metrics`, including `relay_messages_dead_lettered_total`), structured error logs, `/healthz`, and daemon-aware `/readyz` probes (buffer + Postfix `:587` + OpenDKIM `:8891`).
+* **Zero-CVE Security Footprint**: Hardened Alpine 3.22 runtime (`apk upgrade --no-cache`) with `cap_drop: [ALL]`, `no-new-privileges:true`, non-root `relay` daemon (`UID 10001`), and `PLAIN`/`LOGIN`-only SASL over mandatory STARTTLS, continuously audited via Aqua Security Trivy.
+* **Native Telemetry**: Self-updating Prometheus metrics exporter (`/metrics` with `GaugeFunc` `relay_queue_depth`, `relay_queue_ready`, `relay_queue_scheduled`, plus `relay_messages_dead_lettered_total`), structured error logs, `/healthz`, and daemon-aware `/readyz` probes (buffer + Postfix `:587` + OpenDKIM `:8891`).
 
 ---
 
@@ -186,7 +186,8 @@ When `INBOUND_WEBHOOK_URL` is configured, inbound mail delivered to Port 25 is p
 |:---|:---|:---:|:---|
 | `RELAY_DOMAIN` | `example.com` | **Yes** | Primary sending domain |
 | `RELAY_HOSTNAME` | `mail.example.com` | **Yes** | FQDN for HELO/EHLO and MX identification |
-| `RELAY_PORT_HTTP` | `8080` | No | HTTP Ingestion API listening port (also honored by Docker `HEALTHCHECK`) |
+| `RELAY_PORT_HTTP` | `8080` | No | HTTP Ingestion API listening port (unprivileged `>= 1024` as non-root `relay`; also honored by Docker `HEALTHCHECK`) |
+| `RELAY_CONFIG` | _(auto-detect)_ | No | Optional path to unified YAML config file hydrated via `relay export-env` (auto-checks `/etc/drop-relay/config.yaml`; env/secrets override YAML) |
 | `RELAY_API_KEY` | _(empty)_ | **Yes** | Fail-closed Bearer token for `POST /v1/send` (refuses startup if unset unless `ALLOW_INSECURE_NO_AUTH=true`) |
 | `ALLOW_INSECURE_NO_AUTH` | `false` | No | Explicit opt-in to disable Bearer auth on `/v1/send` for local development only |
 | `SMTP_USER` | `relay_user` | **Yes** | Cyrus SASL submission username (port 587) |
@@ -234,9 +235,9 @@ Mount keys read-only (`:ro`) under `/etc/opendkim/keys` or `/etc/relay/dkim`. Ke
 
 `drop-relay` is engineered for mission-critical infrastructure with strict security gating:
 
-* **Fail-Closed Defaults & Least-Privilege Isolation**: `POST /v1/send` fails closed when `RELAY_API_KEY` is unset; Compose binds `:8080`, `:587`, and Redis `:6379` to `127.0.0.1` by default, enables `no-new-privileges:true`, drops all Linux capabilities (`cap_drop: [ALL]`), and retains only the minimal set needed by Postfix/OpenDKIM (`NET_BIND_SERVICE`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, `CHOWN`, `FOWNER`, `FSETID`, `KILL`, `SYS_CHROOT` — dropping unused `SYS_CHROOT` and running `relay` non-root are tracked in [#6](https://github.com/dropin-labs/drop-relay/issues/6)).
-* **Automated CVE Scans**: Continuous vulnerability, misconfiguration, and secret scanning via **Aqua Security Trivy** on Alpine 3.22. Builds strictly fail on `HIGH` or `CRITICAL` findings.
-* **Submission-Only Header Scrubbing**: Dedicated `subcleanup` PCRE filter on `:587` sanitizes internal `Received` headers via `REPLACE` and strips client `User-Agent`/`X-Mailer` metadata while keeping inbound Port 25 mail untouched for DKIM verification.
+* **Fail-Closed Defaults & Least-Privilege Isolation**: `POST /v1/send` fails closed when `RELAY_API_KEY` is unset and `config.Load()` fails fast on invalid configuration; `/usr/local/bin/relay` runs as unprivileged user `relay` (`UID 10001` via `su-exec`) without access to DKIM keys, `sasldb2`, or `UPSTREAM_AUTH_PASS`; Compose binds `:8080`, `:587`, and Redis `:6379` to `127.0.0.1` by default, enables `no-new-privileges:true`, drops all Linux capabilities (`cap_drop: [ALL]`), and retains only the 8 minimal caps needed by Postfix/OpenDKIM (`NET_BIND_SERVICE`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, `CHOWN`, `FOWNER`, `FSETID`, `KILL`).
+* **Automated CVE Scans**: Continuous vulnerability, misconfiguration, and secret scanning via **Aqua Security Trivy** on Alpine 3.22, plus Go `1.26` `-race` and live 8-cap in-container Postfix smoke testing in CI.
+* **Submission-Only Header Scrubbing & Modern SASL**: Dedicated `subcleanup` PCRE filter on `:587` sanitizes internal `Received` headers via `REPLACE` and strips client `User-Agent`/`X-Mailer` metadata while keeping inbound Port 25 mail untouched for DKIM verification; `:587` restricts SASL to `PLAIN`/`LOGIN` over mandatory STARTTLS (deprecated MD5 SASL plugins removed).
 
 To run local security audits:
 ```bash

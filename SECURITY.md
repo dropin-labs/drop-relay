@@ -78,9 +78,11 @@ make scan-image
 
 1. **Minimal Surface Footprint**:
    Multi-stage build packaging a static Go binary into `alpine:3.22` (with `apk upgrade --no-cache`) yielding a compact runtime with 0 known HIGH/CRITICAL CVEs.
-2. **Fail-Closed Auth & Capability Isolation**:
-   * `POST /v1/send` fails closed when `RELAY_API_KEY` is unset (opt-in `ALLOW_INSECURE_NO_AUTH=true` for local development only), and Compose binds `:8080`, `:587`, and Redis `:6379` to `127.0.0.1` by default.
-   * Containers set `no-new-privileges:true`, drop all capabilities (`cap_drop: [ALL]`), and retain only the set needed for MTA socket binding and Postfix/OpenDKIM privilege management (`NET_BIND_SERVICE`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, `CHOWN`, `FOWNER`, `FSETID`, `KILL`, `SYS_CHROOT`; removing unused `SYS_CHROOT` and running `relay` non-root are tracked in [#6](https://github.com/dropin-labs/drop-relay/issues/6)).
+2. **Fail-Closed Auth, Non-Root Daemon & Capability Isolation**:
+   * `POST /v1/send` fails closed when `RELAY_API_KEY` is unset (opt-in `ALLOW_INSECURE_NO_AUTH=true` for local development only), configuration parsing fails fast on malformed parameters, and Compose binds `:8080`, `:587`, and Redis `:6379` to `127.0.0.1` by default.
+   * `/usr/local/bin/relay` drops privileges via `su-exec` to dedicated non-root user `relay` (`UID 10001`), with `UPSTREAM_AUTH_USER`/`UPSTREAM_AUTH_PASS` stripped from its environment and no read access to `/var/run/opendkim/keys`, `/etc/sasl2/sasldb2`, or `/etc/postfix/sasl_passwd.lmdb`.
+   * Containers set `no-new-privileges:true`, drop all capabilities (`cap_drop: [ALL]`), and retain only the 8 minimal capabilities needed for MTA socket binding and Postfix/OpenDKIM privilege management (`NET_BIND_SERVICE`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, `CHOWN`, `FOWNER`, `FSETID`, `KILL`).
+   * Port 587 restricts Cyrus SASL to `PLAIN` and `LOGIN` over mandatory STARTTLS (deprecated `CRAM-MD5`/`DIGEST-MD5` plugins removed), and `relay generate-dkim` protects existing keys with `O_EXCL` unless `-force` is passed.
 3. **Submission-Only Header Hygiene**:
    Dedicated Postfix `subcleanup` PCRE filter (`config/postfix/header_checks.pcre`) sanitizes internal RFC 1918/loopback `Received` hops via `REPLACE` and strips client `User-Agent`/`X-Mailer` headers on `:587` while keeping inbound Port 25 envelopes untouched.
 4. **Cryptographic Validation & Trust Boundaries**:

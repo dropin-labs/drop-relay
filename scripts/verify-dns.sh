@@ -23,6 +23,22 @@ SELECTOR="relay"
 MAIL_HOSTNAME=""
 VPS_IP=""
 
+# POSIX-compliant IPv4 validator (4 decimal octets 0..255)
+is_ipv4() {
+    case "$1" in
+        *[!0-9.]*|""|.*|*.) return 1 ;;
+    esac
+    OLD_IFS="$IFS"
+    IFS='.'
+    set -- $1
+    IFS="$OLD_IFS"
+    [ $# -eq 4 ] || return 1
+    for oct in "$@"; do
+        [ -n "$oct" ] && [ "$oct" -ge 0 ] && [ "$oct" -le 255 ] 2>/dev/null || return 1
+    done
+    return 0
+}
+
 # Parse arguments
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -36,10 +52,15 @@ while [ $# -gt 0 ]; do
             VPS_IP="$2"; shift 2 ;;
         --help)
             echo "Usage: $0 [--domain <domain>] [--selector <selector>] [--hostname <mail_host>] [--ip <public_ip>]"
+            echo "       $0 <domain> [mail_hostname | public_ip] [public_ip]"
             exit 0 ;;
         *)
             if [ -z "$DOMAIN" ]; then
                 DOMAIN="$1"
+            elif is_ipv4 "$1" && [ -z "$VPS_IP" ]; then
+                VPS_IP="$1"
+            elif [ -z "$MAIL_HOSTNAME" ]; then
+                MAIL_HOSTNAME="$1"
             elif [ -z "$VPS_IP" ]; then
                 VPS_IP="$1"
             fi
@@ -68,7 +89,7 @@ PASSED_CHECKS=0
 FAILED_CHECKS=0
 WARNINGS=0
 
-# DoH Query Helper using Google / Cloudflare
+# DoH Query Helper using Google DNS-over-HTTPS (dns.google)
 doh_query() {
     name="$1"
     type="$2"
@@ -138,10 +159,11 @@ echo "${BLUE}[2/6] Auditing SPF Authorization...${NC}"
 TXT_JSON=$(doh_query "$DOMAIN" "TXT")
 SPF_RECORDS=$(echo "$TXT_JSON" | jq -r '.Answer[]? | select(.type == 16) | .data' 2>/dev/null | tr -d '"' | grep -i '^v=spf1' || true)
 
-SPF_COUNT=$(echo "$SPF_RECORDS" | grep -c '^v=spf1' || true)
+SPF_COUNT=$(printf '%s\n' "$SPF_RECORDS" | grep -ci '^v=spf1' || true)
 
 if [ "$SPF_COUNT" -eq 1 ]; then
-    case "$SPF_RECORDS" in
+    SPF_LOWER=$(printf '%s' "$SPF_RECORDS" | tr '[:upper:]' '[:lower:]')
+    case "$SPF_LOWER" in
         *"-all")
             pass "SPF configured with strict hardfail (-all)" "$SPF_RECORDS" ;;
         *"~all")
@@ -229,7 +251,9 @@ if [ -z "$VPS_IP" ]; then
     VPS_IP=$(echo "$HOST_JSON" | jq -r '.Answer[]? | select(.type == 1) | .data' 2>/dev/null | head -n1 || true)
 fi
 
-if [ -n "$VPS_IP" ]; then
+if [ -n "$VPS_IP" ] && ! is_ipv4 "$VPS_IP"; then
+    warn "Skipped PTR check: '${VPS_IP}' is not a valid IPv4 address" "Specify an IPv4 address via --ip <public_ip> (use --hostname for mail hostnames)."
+elif [ -n "$VPS_IP" ]; then
     # Build in-addr.arpa format
     O1=$(echo "$VPS_IP" | awk -F. '{print $1}')
     O2=$(echo "$VPS_IP" | awk -F. '{print $2}')

@@ -22,14 +22,14 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: 'go.mod'
           cache: true
 
       - name: Static Analysis (go vet)
         run: go vet ./...
 
-      - name: Run Unit Tests
-        run: go test -v ./internal/...
+      - name: Run Unit Tests (with race detector)
+        run: go test -v -race -count=1 ./...
 
       - name: Run Synthetic End-to-End Test Suite
         run: |
@@ -82,7 +82,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: 'go.mod'
           cache: true
 
       - name: Build Binary
@@ -112,13 +112,145 @@ jobs:
           file: docker/Dockerfile
           load: true
           push: false
-          tags: dropinlabs/drop-relay:ci-scan
+          tags: ghcr.io/dropin-labs/drop-relay:ci-scan
+
+      - name: In-Container Hardened Runtime & Postfix Smoke Test
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/dropin-labs/drop-relay:ci-scan"
+          CAPS=(
+            --security-opt no-new-privileges:true
+            --cap-drop=ALL
+            --cap-add=NET_BIND_SERVICE
+            --cap-add=SETUID
+            --cap-add=SETGID
+            --cap-add=DAC_OVERRIDE
+            --cap-add=CHOWN
+            --cap-add=FOWNER
+            --cap-add=FSETID
+            --cap-add=KILL
+          )
+          TMP_CFG=$(mktemp)
+          cleanup() {
+            docker rm -f ci-smoke-direct ci-smoke-smarthost ci-smoke-yaml >/dev/null 2>&1 || true
+            rm -f "$TMP_CFG"
+          }
+          trap cleanup EXIT
+
+          echo "==> 1. Direct MX + 8-cap non-root relay + Postfix/OpenDKIM smoke test"
+          docker run -d --name ci-smoke-direct "${CAPS[@]}" \
+            -e RELAY_DOMAIN=example.com \
+            -e RELAY_HOSTNAME=mail.example.com \
+            -e RELAY_API_KEY=ci_smoke_key \
+            -e SMTP_PASS=ci_smoke_pass \
+            "$IMAGE"
+
+          READY=0
+          for i in $(seq 1 30); do
+            if docker exec ci-smoke-direct wget -qO /dev/null http://127.0.0.1:8080/readyz 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$READY" -ne 1 ]]; then
+            docker logs ci-smoke-direct
+            exit 1
+          fi
+
+          docker exec ci-smoke-direct sh -eu -c '
+            postfix check
+            postconf -n | grep -q "^default_destination_rate_delay = 0s$"
+            ! postconf -n | grep -q "^header_checks ="
+            postconf -M | grep -q "subcleanup"
+            postconf -M | grep -q "milter_default_action=tempfail"
+            RELAY_UID=$(awk "/^Uid:/ {print \$2}" "/proc/$(pidof relay)/status")
+            test "$RELAY_UID" = "10001"
+            METRICS=$(wget -qO- http://127.0.0.1:8080/metrics)
+            echo "$METRICS" | grep -q "^relay_queue_depth 0$"
+            echo "$METRICS" | grep -q "^relay_queue_ready 0$"
+            echo "$METRICS" | grep -q "^relay_queue_scheduled 0$"
+          '
+
+          docker stop -t 15 ci-smoke-direct
+          EXIT_CODE=$(docker inspect -f '{{.State.ExitCode}}' ci-smoke-direct)
+          test "$EXIT_CODE" = "0"
+
+          echo "==> 2. Smart-host + cohort_limit + sasl_passwd.lmdb 0600 smoke test"
+          docker run -d --name ci-smoke-smarthost "${CAPS[@]}" \
+            -e RELAY_DOMAIN=example.com \
+            -e RELAY_HOSTNAME=mail.example.com \
+            -e RELAY_API_KEY=ci_smoke_key \
+            -e SMTP_PASS=ci_smoke_pass \
+            -e UPSTREAM_SMART_HOST=smtp.sendgrid.net:587 \
+            -e UPSTREAM_AUTH_USER=apikey \
+            -e UPSTREAM_AUTH_PASS=ci_upstream_secret \
+            -e DESTINATION_RATE_DELAY=1s \
+            "$IMAGE"
+
+          READY=0
+          for i in $(seq 1 30); do
+            if docker exec ci-smoke-smarthost wget -qO /dev/null http://127.0.0.1:8080/readyz 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$READY" -ne 1 ]]; then
+            docker logs ci-smoke-smarthost
+            exit 1
+          fi
+
+          docker exec ci-smoke-smarthost sh -eu -c '
+            postfix check
+            postconf -n | grep -q "^relayhost = \[smtp\.sendgrid\.net\]:587$"
+            postconf -n | grep -q "^default_destination_concurrency_failed_cohort_limit = 20$"
+            test ! -e /etc/postfix/sasl_passwd
+            test "$(stat -c %a /etc/postfix/sasl_passwd.lmdb)" = "600"
+            RELAY_ENV=$(su-exec relay:relay sh -c "tr \"\0\" \"\n\" < /proc/$(pidof relay)/environ")
+            echo "$RELAY_ENV" | grep -q "^RELAY_DOMAIN=example.com$"
+            ! echo "$RELAY_ENV" | grep -q "^UPSTREAM_AUTH_PASS="
+            ! echo "$RELAY_ENV" | grep -q "^UPSTREAM_AUTH_USER="
+          '
+          docker stop -t 15 ci-smoke-smarthost
+
+          echo "==> 3. Unified YAML mount (0600) + fail-fast invalid env verification"
+          cat > "$TMP_CFG" <<'YAML'
+          domain: "yaml.example"
+          api_key: "yaml_ci_api_key"
+          smtp_pass: "yaml_ci_smtp_pass"
+          buffer_type: "disk"
+          YAML
+          chmod 600 "$TMP_CFG"
+
+          docker run -d --name ci-smoke-yaml "${CAPS[@]}" \
+            -v "$TMP_CFG:/etc/drop-relay/config.yaml:ro" \
+            "$IMAGE"
+
+          READY=0
+          for i in $(seq 1 30); do
+            if docker exec ci-smoke-yaml wget -qO /dev/null http://127.0.0.1:8080/readyz 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$READY" -ne 1 ]]; then
+            docker logs ci-smoke-yaml
+            exit 1
+          fi
+          docker stop -t 15 ci-smoke-yaml
+
+          if docker run --rm "${CAPS[@]}" -e RELAY_PORT_HTTP=invalid "$IMAGE" >/dev/null 2>&1; then
+            echo "Expected container to fail fast on invalid RELAY_PORT_HTTP"
+            exit 1
+          fi
 
       - name: Scan Container Image with Trivy (SARIF)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'image'
-          image-ref: 'dropinlabs/drop-relay:ci-scan'
+          image-ref: 'ghcr.io/dropin-labs/drop-relay:ci-scan'
           trivy-config: 'trivy.yaml'
           format: 'sarif'
           output: 'trivy-image-results.sarif'
@@ -136,7 +268,7 @@ jobs:
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'image'
-          image-ref: 'dropinlabs/drop-relay:ci-scan'
+          image-ref: 'ghcr.io/dropin-labs/drop-relay:ci-scan'
           trivy-config: 'trivy.yaml'
           format: 'table'
           severity: 'HIGH,CRITICAL'

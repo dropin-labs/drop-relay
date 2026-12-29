@@ -9,8 +9,9 @@
 set -eu
 
 DOMAIN=""
-SELECTOR="default"
+SELECTOR=""
 OUT_PATH=""
+FORCE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -20,8 +21,11 @@ while [ $# -gt 0 ]; do
             SELECTOR="$2"; shift 2 ;;
         --out|-o)
             OUT_PATH="$2"; shift 2 ;;
-        --help)
-            echo "Usage: $0 --domain <domain> [--selector <selector>] [--out <private_key_path>]"
+        --force|-f)
+            FORCE=1; shift ;;
+        --help|-h)
+            echo "Usage: $0 [--domain <domain>] [--selector <selector>] [--out <private_key_path>] [--force]"
+            echo "       $0 <domain> [selector]"
             exit 0 ;;
         *)
             if [ -z "$DOMAIN" ]; then
@@ -33,21 +37,23 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+SELECTOR="${SELECTOR:-${DKIM_SELECTOR:-relay}}"
+
 if [ -z "$DOMAIN" ]; then
     echo "ERROR: --domain is required."
-    echo "Usage: $0 --domain <domain> [--selector <selector>] [--out <private_key_path>]"
+    echo "Usage: $0 --domain <domain> [--selector <selector>] [--out <private_key_path>] [--force]"
     exit 1
 fi
 
-# Default output directory: ./keys or /etc/relay/dkim
+# Default output path uses the unambiguous v0.2.0+ multi-tenant filename convention
 if [ -z "$OUT_PATH" ]; then
-    if [ -w "/etc/relay/dkim" ]; then
-        OUT_PATH="/etc/relay/dkim/${DOMAIN}.private"
-    elif [ -w "/etc/opendkim/keys" ]; then
-        OUT_PATH="/etc/opendkim/keys/${SELECTOR}.${DOMAIN}.private"
+    if [ -w "/etc/opendkim/keys" ]; then
+        OUT_PATH="/etc/opendkim/keys/${SELECTOR}._domainkey.${DOMAIN}.private"
+    elif [ -w "/etc/relay/dkim" ]; then
+        OUT_PATH="/etc/relay/dkim/${SELECTOR}._domainkey.${DOMAIN}.private"
     else
         mkdir -p "./keys"
-        OUT_PATH="./keys/${DOMAIN}.private"
+        OUT_PATH="./keys/${SELECTOR}._domainkey.${DOMAIN}.private"
     fi
 fi
 
@@ -63,14 +69,31 @@ elif command -v relay >/dev/null 2>&1; then
 fi
 
 if [ -n "$RELAY_BIN" ]; then
-    "$RELAY_BIN" generate-dkim -domain "$DOMAIN" -selector "$SELECTOR" -out "$OUT_PATH"
+    if [ "$FORCE" -eq 1 ]; then
+        "$RELAY_BIN" generate-dkim -domain "$DOMAIN" -selector "$SELECTOR" -out "$OUT_PATH" -force
+    else
+        "$RELAY_BIN" generate-dkim -domain "$DOMAIN" -selector "$SELECTOR" -out "$OUT_PATH"
+    fi
     exit 0
 fi
 
-# 2. Fallback using openssl
+# 2. Fallback using openssl (respects existence guard & atomic 0400 write)
+if [ -e "$OUT_PATH" ] && [ "$FORCE" -ne 1 ]; then
+    echo "ERROR: DKIM private key already exists at ${OUT_PATH} (pass --force to overwrite)." >&2
+    exit 1
+fi
+
 echo "[INFO] Using openssl fallback generator..."
-openssl genrsa -out "$OUT_PATH" 2048 2>/dev/null
-chmod 400 "$OUT_PATH"
+OUT_DIR=$(dirname "$OUT_PATH")
+TMP_KEY=$(umask 077 && mktemp "${OUT_DIR}/.dkim-XXXXXX.tmp")
+trap 'rm -f "$TMP_KEY"' EXIT
+(
+    umask 077
+    openssl genrsa -out "$TMP_KEY" 2048 2>/dev/null
+    chmod 400 "$TMP_KEY"
+)
+mv -f "$TMP_KEY" "$OUT_PATH"
+trap - EXIT
 
 PUB_B64=$(openssl rsa -in "$OUT_PATH" -pubout -outform PEM 2>/dev/null | grep -v '^-' | tr -d '\n')
 DNS_RECORD="v=DKIM1; k=rsa; p=${PUB_B64}"

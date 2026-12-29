@@ -123,7 +123,7 @@ mkdir -p /etc/sasl2
 cat > /etc/sasl2/smtpd.conf <<'EOF'
 pwcheck_method: auxprop
 auxprop_plugin: sasldb
-mech_list: PLAIN LOGIN CRAM-MD5 DIGEST-MD5
+mech_list: PLAIN LOGIN
 log_level: 3
 EOF
 
@@ -299,10 +299,16 @@ fi
 newaliases 2>/dev/null || true
 postfix set-permissions 2>/dev/null || true
 
-# Ensure spool directory exists with strict permissions (honor RELAY_SPOOL_DIR first)
+# Ensure spool directory exists and is owned by non-root user 'relay'
+# (handles seamless upgrades from pre-v0.2.1 root-owned persistent volumes).
 SPOOL_DIR_VAL="${RELAY_SPOOL_DIR:-${SPOOL_DIR:-/var/spool/drop-relay}}"
 mkdir -p "$SPOOL_DIR_VAL"
+chown -R relay:relay "$SPOOL_DIR_VAL"
 chmod 750 "$SPOOL_DIR_VAL"
+
+if [[ "${RELAY_PORT_HTTP:-8080}" -lt 1024 ]]; then
+    echo "[WARN] RELAY_PORT_HTTP=${RELAY_PORT_HTTP} is < 1024; non-root user 'relay' (UID 10001) cannot bind privileged ports."
+fi
 
 # Re-assert permissions
 chown root:nobody /etc/drop-relay/inbound.env /usr/local/bin/mail-ingest.sh
@@ -316,8 +322,9 @@ opendkim -x /etc/opendkim/opendkim.conf -P /var/run/opendkim/opendkim.pid
 echo "[INFO] Starting Postfix MTA master..."
 postfix start
 
-echo "[INFO] Starting drop-relay Ingestion & Buffer Daemon..."
-/usr/local/bin/relay -no-config-file &
+echo "[INFO] Starting drop-relay Ingestion & Buffer Daemon as non-root user 'relay'..."
+env -u UPSTREAM_AUTH_USER -u UPSTREAM_AUTH_PASS \
+    su-exec relay:relay /usr/local/bin/relay -no-config-file &
 RELAY_PID=$!
 
 SHUTTING_DOWN=0

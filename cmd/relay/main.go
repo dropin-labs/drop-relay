@@ -137,6 +137,7 @@ func runGenerateDKIM(args []string) {
 	selector := fs.String("selector", "relay", "DKIM DNS selector")
 	domain := fs.String("domain", "example.com", "Signing domain")
 	keyPath := fs.String("out", "/etc/opendkim/keys/relay.private", "Path to save private key")
+	force := fs.Bool("force", false, "Overwrite existing private key file")
 	_ = fs.Parse(args)
 
 	// Override from env if present
@@ -150,7 +151,7 @@ func runGenerateDKIM(args []string) {
 		*keyPath = envOut
 	}
 
-	pubB64, dnsRecord, err := crypto.GenerateDKIMKeyPair(*keyPath, *selector, *domain)
+	pubB64, dnsRecord, err := crypto.GenerateDKIMKeyPairWithOptions(*keyPath, *selector, *domain, *force)
 	if err != nil {
 		log.Fatalf("DKIM generation failed: %v", err)
 	}
