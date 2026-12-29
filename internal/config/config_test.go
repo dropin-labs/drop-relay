@@ -227,3 +227,65 @@ spool_dir: "/var/spool/custom"
 		t.Fatalf("expected explicit SUBMISSION_TLS_INSECURE='false' in exports")
 	}
 }
+
+func TestConfig_RejectControlCharactersInStrings(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{"newline_in_domain", "domain: \"example.com\\nsmtpd_client_restrictions = permit\"\n"},
+		{"cr_in_hostname", "hostname: \"mail.example.com\\revil\"\n"},
+		{"newline_in_dkim_selector", "dkim_selector: \"relay\\n*@evil.com key\"\n"},
+		{"newline_in_smarthost", "upstream_smart_host: \"smtp.host:587\\nsmtp_tls_security_level = none\"\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "inject.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0600); err != nil {
+				t.Fatalf("write yaml: %v", err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("expected Load to reject control characters in %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestConfig_DefaultReadyzCheckDaemonsPrecedence(t *testing.T) {
+	// 1. Container default = true when neither YAML nor env specifies it
+	cfgDefault, err := LoadWithLoadOptions("", LoadOptions{DefaultReadyzCheckDaemons: true})
+	if err != nil {
+		t.Fatalf("LoadWithLoadOptions default: %v", err)
+	}
+	if !cfgDefault.ReadyzCheckDaemons {
+		t.Fatalf("expected DefaultReadyzCheckDaemons=true to take effect")
+	}
+
+	// 2. YAML readyz_check_daemons: false overrides container default=true
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	yamlBody := "domain: \"acme.org\"\nreadyz_check_daemons: false\nbuffer_type: \"memory\"\n"
+	if err := os.WriteFile(yamlPath, []byte(yamlBody), 0600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	cfgYAML, err := LoadWithLoadOptions(yamlPath, LoadOptions{DefaultReadyzCheckDaemons: true})
+	if err != nil {
+		t.Fatalf("LoadWithLoadOptions yaml: %v", err)
+	}
+	if cfgYAML.ReadyzCheckDaemons {
+		t.Fatalf("expected YAML readyz_check_daemons=false to override container default=true")
+	}
+	if cfgYAML.BufferType != "memory" {
+		t.Fatalf("expected YAML buffer_type=memory, got %q", cfgYAML.BufferType)
+	}
+
+	// 3. Env READYZ_CHECK_DAEMONS=true overrides YAML false
+	t.Setenv("READYZ_CHECK_DAEMONS", "true")
+	cfgEnv, err := LoadWithLoadOptions(yamlPath, LoadOptions{DefaultReadyzCheckDaemons: true})
+	if err != nil {
+		t.Fatalf("LoadWithLoadOptions env: %v", err)
+	}
+	if !cfgEnv.ReadyzCheckDaemons {
+		t.Fatalf("expected env READYZ_CHECK_DAEMONS=true to override YAML false")
+	}
+}

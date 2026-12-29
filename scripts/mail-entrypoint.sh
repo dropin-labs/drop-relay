@@ -49,15 +49,19 @@ if [[ -z "${RELAY_CONFIG:-}" ]]; then
     fi
 fi
 
-EXPORT_ARGS=()
+EXPORT_ARGS=(-default-readyz-check-daemons)
 if [[ -n "${RELAY_CONFIG:-}" ]]; then
     echo "[INFO] Loading unified configuration from ${RELAY_CONFIG} (env overrides YAML)..."
-    EXPORT_ARGS=(-config "$RELAY_CONFIG")
+    EXPORT_ARGS+=(-config "$RELAY_CONFIG")
 fi
 # Capture stdout before eval so set -e aborts immediately on invalid config/YAML.
 EXPORTED_ENV=$(/usr/local/bin/relay export-env "${EXPORT_ARGS[@]}")
 eval "$EXPORTED_ENV"
 unset EXPORTED_ENV
+
+# Persist resolved HTTP port so Docker HEALTHCHECK probes the active listener even when set via YAML.
+printf '%s\n' "${RELAY_PORT_HTTP:-8080}" > /run/drop-relay.port
+chmod 644 /run/drop-relay.port
 
 # Postfix-specific tuning variables (not owned by Go config.Config)
 export SMTP_TLS_LOGLEVEL="${SMTP_TLS_LOGLEVEL:-1}"
@@ -303,7 +307,7 @@ postfix set-permissions 2>/dev/null || true
 # (handles seamless upgrades from pre-v0.2.1 root-owned persistent volumes).
 SPOOL_DIR_VAL="${RELAY_SPOOL_DIR:-${SPOOL_DIR:-/var/spool/drop-relay}}"
 mkdir -p "$SPOOL_DIR_VAL"
-chown -R relay:relay "$SPOOL_DIR_VAL"
+chown -R -h relay:relay "$SPOOL_DIR_VAL"
 chmod 750 "$SPOOL_DIR_VAL"
 
 if [[ "${RELAY_PORT_HTTP:-8080}" -lt 1024 ]]; then

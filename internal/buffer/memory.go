@@ -84,6 +84,11 @@ func (b *MemoryBuffer) Enqueue(ctx context.Context, msg *Message) error {
 		return b.schedule(msg)
 	}
 
+	// Lock-free fast-path avoids bouncing readyDepth cache line or overshooting metrics during 503 storms.
+	if len(b.queue) >= b.capacity {
+		return ErrBufferFull
+	}
+
 	b.readyDepth.Add(1)
 	select {
 	case <-ctx.Done():

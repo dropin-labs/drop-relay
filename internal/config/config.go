@@ -72,15 +72,26 @@ type Config struct {
 	LogLevel string `yaml:"log_level"`
 }
 
+// LoadOptions controls config discovery and runtime-specific defaults applied before YAML/env overrides.
+type LoadOptions struct {
+	SkipDefaultYAML           bool
+	DefaultReadyzCheckDaemons bool
+}
+
 // Load loads the configuration from environment variables and an optional YAML config file path.
 // Precedence: Defaults -> YAML file -> Environment variables.
 func Load(configPath string) (*Config, error) {
-	return LoadWithOptions(configPath, false)
+	return LoadWithLoadOptions(configPath, LoadOptions{})
 }
 
 // LoadWithOptions loads configuration with control over whether the default config/config.yaml
 // file is auto-discovered when configPath is empty (used by container entrypoint after export-env).
 func LoadWithOptions(configPath string, skipDefaultYAML bool) (*Config, error) {
+	return LoadWithLoadOptions(configPath, LoadOptions{SkipDefaultYAML: skipDefaultYAML})
+}
+
+// LoadWithLoadOptions loads configuration using explicit LoadOptions.
+func LoadWithLoadOptions(configPath string, opts LoadOptions) (*Config, error) {
 	cfg := &Config{
 		Domain:                "example.com",
 		Hostname:              "mail.example.com",
@@ -93,7 +104,7 @@ func LoadWithOptions(configPath string, skipDefaultYAML bool) (*Config, error) {
 		DispatcherConcurrency: 6,
 		SMTPTimeout:           30 * time.Second,
 		OpenDKIMAddr:          "127.0.0.1:8891",
-		ReadyzCheckDaemons:    false,
+		ReadyzCheckDaemons:    opts.DefaultReadyzCheckDaemons,
 		DKIMSelector:          "relay",
 		DKIMKeyPath:           "/etc/opendkim/keys/relay.private",
 		InboundWebhookURL:     "",
@@ -121,7 +132,7 @@ func LoadWithOptions(configPath string, skipDefaultYAML bool) (*Config, error) {
 		if err := loadYAML(configPath, cfg); err != nil {
 			return nil, fmt.Errorf("failed to parse config file: %w", err)
 		}
-	} else if !skipDefaultYAML {
+	} else if !opts.SkipDefaultYAML {
 		if _, err := os.Stat("config/config.yaml"); err == nil {
 			if err := loadYAML("config/config.yaml", cfg); err != nil {
 				return nil, fmt.Errorf("failed to parse default config.yaml: %w", err)
@@ -305,6 +316,40 @@ func (c *Config) Validate() error {
 	if c.DKIMSelector == "" {
 		return fmt.Errorf("invalid config: dkim_selector must not be empty")
 	}
+
+	// Reject CR/LF/NUL control characters across all string config fields to prevent
+	// Postfix/OpenDKIM template injection via mounted YAML or environment values.
+	stringFields := []struct {
+		name string
+		val  string
+	}{
+		{"domain", c.Domain},
+		{"hostname", c.Hostname},
+		{"api_key", c.APIKey},
+		{"smtp_user", c.SMTPUser},
+		{"smtp_pass", c.SMTPPass},
+		{"submission_host", c.SubmissionHost},
+		{"opendkim_addr", c.OpenDKIMAddr},
+		{"dkim_selector", c.DKIMSelector},
+		{"dkim_key_path", c.DKIMKeyPath},
+		{"inbound_webhook_url", c.InboundWebhookURL},
+		{"integrity_secret", c.RelayIntegritySecret},
+		{"upstream_smart_host", c.UpstreamSmartHost},
+		{"upstream_auth_user", c.UpstreamAuthUser},
+		{"upstream_auth_pass", c.UpstreamAuthPass},
+		{"tls_cert_path", c.TLSCertPath},
+		{"tls_key_path", c.TLSKeyPath},
+		{"spool_dir", c.SpoolDir},
+		{"redis_url", c.RedisURL},
+		{"redis_stream", c.RedisStream},
+		{"redis_group", c.RedisGroup},
+	}
+	for _, f := range stringFields {
+		if strings.ContainsAny(f.val, "\r\n\x00") {
+			return fmt.Errorf("invalid config: %s must not contain CR, LF, or NUL control characters", f.name)
+		}
+	}
+
 	if c.PortHTTP < 1 || c.PortHTTP > 65535 {
 		return fmt.Errorf("invalid RELAY_PORT_HTTP / port_http %d: must be between 1 and 65535", c.PortHTTP)
 	}

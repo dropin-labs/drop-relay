@@ -26,9 +26,10 @@ type RedisBuffer struct {
 	group        string
 	consumerName string
 
-	depthCache     atomic.Int64
-	depthUpdatedAt atomic.Int64 // UnixNano
-	refreshing     atomic.Bool
+	depthCache       atomic.Int64
+	depthUpdatedAt   atomic.Int64 // UnixNano of last successful refresh
+	depthAttemptedAt atomic.Int64 // UnixNano of last refresh attempt (enforces TTL cooldown on errors too)
+	refreshing       atomic.Bool
 	closed         atomic.Bool
 	bgMu           sync.Mutex
 	bgCtx          context.Context
@@ -76,9 +77,11 @@ func NewRedisBuffer(redisURL, stream, group string) (*RedisBuffer, error) {
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
 	}
+	nowNano := time.Now().UnixNano()
+	b.depthAttemptedAt.Store(nowNano)
 	if initialLen, lErr := client.XLen(ctx, stream).Result(); lErr == nil {
 		b.depthCache.Store(initialLen)
-		b.depthUpdatedAt.Store(time.Now().UnixNano())
+		b.depthUpdatedAt.Store(nowNano)
 	}
 	return b, nil
 }
@@ -158,30 +161,34 @@ func (b *RedisBuffer) Nack(ctx context.Context, id string, err error) error {
 // Depth returns the live stream length directly from Redis (used by /healthz and /readyz)
 // and refreshes the non-blocking cache consumed by Prometheus /metrics.
 func (b *RedisBuffer) Depth(ctx context.Context) (int64, error) {
+	nowNano := time.Now().UnixNano()
+	b.depthAttemptedAt.Store(nowNano)
 	n, err := b.client.XLen(ctx, b.stream).Result()
 	if err == nil {
 		b.depthCache.Store(n)
-		b.depthUpdatedAt.Store(time.Now().UnixNano())
+		b.depthUpdatedAt.Store(nowNano)
 	}
 	return n, err
 }
 
 // Stats returns the cached Redis backlog in O(1) without blocking Prometheus /metrics scrapes.
-// When the cache is older than 5s, a single bounded background refresh is triggered.
+// When the last refresh attempt is older than 5s, a single bounded background refresh is triggered
+// (rate-limited by depthAttemptedAt so Redis outages do not trigger per-scrape retry storms).
 func (b *RedisBuffer) Stats(_ context.Context) (QueueStats, error) {
 	cached := b.depthCache.Load()
 	if cached < 0 {
 		cached = 0
 	}
 
-	lastUpdated := b.depthUpdatedAt.Load()
-	if !b.closed.Load() && b.client != nil && time.Since(time.Unix(0, lastUpdated)) >= redisDepthCacheTTL {
+	lastAttempt := b.depthAttemptedAt.Load()
+	if !b.closed.Load() && b.client != nil && time.Since(time.Unix(0, lastAttempt)) >= redisDepthCacheTTL {
 		if b.refreshing.CompareAndSwap(false, true) {
 			b.bgMu.Lock()
 			if b.closed.Load() || b.client == nil {
 				b.bgMu.Unlock()
 				b.refreshing.Store(false)
 			} else {
+				b.depthAttemptedAt.Store(time.Now().UnixNano())
 				b.bgWg.Add(1)
 				b.bgMu.Unlock()
 				go func() {
@@ -191,9 +198,12 @@ func (b *RedisBuffer) Stats(_ context.Context) (QueueStats, error) {
 					ctx, cancel := context.WithTimeout(b.bgCtx, redisDepthRefreshTimeout)
 					defer cancel()
 
-					if n, err := b.client.XLen(ctx, b.stream).Result(); err == nil {
+					n, err := b.client.XLen(ctx, b.stream).Result()
+					nowNano := time.Now().UnixNano()
+					b.depthAttemptedAt.Store(nowNano)
+					if err == nil {
 						b.depthCache.Store(n)
-						b.depthUpdatedAt.Store(time.Now().UnixNano())
+						b.depthUpdatedAt.Store(nowNano)
 					}
 				}()
 			}

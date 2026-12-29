@@ -38,6 +38,51 @@ func readQueueStats() QueueStats {
 	return src.fn()
 }
 
+type queueStatsCollector struct {
+	depthDesc     *prometheus.Desc
+	readyDesc     *prometheus.Desc
+	scheduledDesc *prometheus.Desc
+}
+
+func newQueueStatsCollector() *queueStatsCollector {
+	return &queueStatsCollector{
+		depthDesc: prometheus.NewDesc(
+			prometheus.BuildFQName("relay", "", "queue_depth"),
+			"Current total count of active messages in the spool buffer (ready + scheduled).",
+			nil, nil,
+		),
+		readyDesc: prometheus.NewDesc(
+			prometheus.BuildFQName("relay", "", "queue_ready"),
+			"Current count of immediately dispatchable and in-flight messages in the spool buffer.",
+			nil, nil,
+		),
+		scheduledDesc: prometheus.NewDesc(
+			prometheus.BuildFQName("relay", "", "queue_scheduled"),
+			"Current count of future-scheduled and retry-backoff messages in the spool buffer.",
+			nil, nil,
+		),
+	}
+}
+
+func (c *queueStatsCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.depthDesc
+	ch <- c.readyDesc
+	ch <- c.scheduledDesc
+}
+
+// Collect invokes the bound stats callback exactly once per Prometheus scrape so all three
+// queue gauges reflect one consistent point-in-time snapshot (depth == ready + scheduled).
+func (c *queueStatsCollector) Collect(ch chan<- prometheus.Metric) {
+	st := readQueueStats()
+	ch <- prometheus.MustNewConstMetric(c.depthDesc, prometheus.GaugeValue, float64(st.Total))
+	ch <- prometheus.MustNewConstMetric(c.readyDesc, prometheus.GaugeValue, float64(st.Ready))
+	ch <- prometheus.MustNewConstMetric(c.scheduledDesc, prometheus.GaugeValue, float64(st.Scheduled))
+}
+
+func init() {
+	prometheus.MustRegister(newQueueStatsCollector())
+}
+
 var (
 	// IngestedTotal tracks the total number of messages received via HTTP or SMTP.
 	IngestedTotal = promauto.NewCounterVec(
@@ -77,42 +122,6 @@ var (
 			Help:      "Total count of messages moved to dead-letter storage or dropped after permanent/exhausted failures.",
 		},
 		[]string{"reason"},
-	)
-
-	// QueueDepth dynamically reports total active messages in the spool buffer (ready + scheduled).
-	QueueDepth = promauto.NewGaugeFunc(
-		prometheus.GaugeOpts{
-			Namespace: "relay",
-			Name:      "queue_depth",
-			Help:      "Current total count of active messages in the spool buffer (ready + scheduled).",
-		},
-		func() float64 {
-			return float64(readQueueStats().Total)
-		},
-	)
-
-	// QueueReady dynamically reports immediately dispatchable and in-flight messages.
-	QueueReady = promauto.NewGaugeFunc(
-		prometheus.GaugeOpts{
-			Namespace: "relay",
-			Name:      "queue_ready",
-			Help:      "Current count of immediately dispatchable and in-flight messages in the spool buffer.",
-		},
-		func() float64 {
-			return float64(readQueueStats().Ready)
-		},
-	)
-
-	// QueueScheduled dynamically reports future-scheduled and retry-backoff messages.
-	QueueScheduled = promauto.NewGaugeFunc(
-		prometheus.GaugeOpts{
-			Namespace: "relay",
-			Name:      "queue_scheduled",
-			Help:      "Current count of future-scheduled and retry-backoff messages in the spool buffer.",
-		},
-		func() float64 {
-			return float64(readQueueStats().Scheduled)
-		},
 	)
 
 	// DeliveryDuration tracks latency of SMTP dispatches.

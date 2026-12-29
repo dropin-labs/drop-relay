@@ -26,9 +26,9 @@ VPS_IP=""
 # POSIX-compliant IPv4 validator (4 decimal octets 0..255)
 is_ipv4() {
     case "$1" in
-        *[!0-9.]*|""|.*|*.) return 1 ;;
+        *[!0-9.]*|""|.*|*.|*..*) return 1 ;;
     esac
-    OLD_IFS="$IFS"
+    OLD_IFS="${IFS:-}"
     IFS='.'
     set -- $1
     IFS="$OLD_IFS"
@@ -43,12 +43,16 @@ is_ipv4() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain|-d)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
             DOMAIN="$2"; shift 2 ;;
         --selector|-s)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
             SELECTOR="$2"; shift 2 ;;
         --hostname|-h)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
             MAIL_HOSTNAME="$2"; shift 2 ;;
         --ip|-i)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
             VPS_IP="$2"; shift 2 ;;
         --help)
             echo "Usage: $0 [--domain <domain>] [--selector <selector>] [--hostname <mail_host>] [--ip <public_ip>]"

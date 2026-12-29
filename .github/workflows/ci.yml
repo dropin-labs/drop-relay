@@ -214,12 +214,13 @@ jobs:
           '
           docker stop -t 15 ci-smoke-smarthost
 
-          echo "==> 3. Unified YAML mount (0600) + fail-fast invalid env verification"
+          echo "==> 3. Unified YAML mount (0600, custom port_http + buffer_type) + HEALTHCHECK + fail-fast env"
           cat > "$TMP_CFG" <<'YAML'
           domain: "yaml.example"
+          port_http: 9090
           api_key: "yaml_ci_api_key"
           smtp_pass: "yaml_ci_smtp_pass"
-          buffer_type: "disk"
+          buffer_type: "memory"
           YAML
           chmod 600 "$TMP_CFG"
 
@@ -229,7 +230,7 @@ jobs:
 
           READY=0
           for i in $(seq 1 30); do
-            if docker exec ci-smoke-yaml wget -qO /dev/null http://127.0.0.1:8080/readyz 2>/dev/null; then
+            if docker exec ci-smoke-yaml sh -c 'PORT=$(cat /run/drop-relay.port 2>/dev/null || echo "${RELAY_PORT_HTTP:-8080}"); wget -qO /dev/null "http://127.0.0.1:${PORT}/readyz"' 2>/dev/null; then
               READY=1
               break
             fi
@@ -239,6 +240,10 @@ jobs:
             docker logs ci-smoke-yaml
             exit 1
           fi
+          docker exec ci-smoke-yaml sh -eu -c '
+            test "$(cat /run/drop-relay.port)" = "9090"
+            wget -qO- http://127.0.0.1:9090/healthz | grep -q "\"buffer_type\":\"memory\""
+          '
           docker stop -t 15 ci-smoke-yaml
 
           if docker run --rm "${CAPS[@]}" -e RELAY_PORT_HTTP=invalid "$IMAGE" >/dev/null 2>&1; then

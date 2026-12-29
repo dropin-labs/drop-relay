@@ -16,10 +16,13 @@ FORCE=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain|-d)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
             DOMAIN="$2"; shift 2 ;;
         --selector|-s)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
             SELECTOR="$2"; shift 2 ;;
         --out|-o)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
             OUT_PATH="$2"; shift 2 ;;
         --force|-f)
             FORCE=1; shift ;;
@@ -85,7 +88,7 @@ fi
 
 echo "[INFO] Using openssl fallback generator..."
 OUT_DIR=$(dirname "$OUT_PATH")
-TMP_KEY=$(umask 077 && mktemp "${OUT_DIR}/.dkim-XXXXXX.tmp")
+TMP_KEY=$(umask 077 && mktemp "${OUT_DIR}/.dkim.tmp.XXXXXX")
 trap 'rm -f "$TMP_KEY"' EXIT
 (
     umask 077

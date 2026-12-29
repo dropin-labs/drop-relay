@@ -3,6 +3,8 @@ package buffer
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -162,4 +164,35 @@ func TestMemoryBuffer_DepthAndStatsLifecycle(t *testing.T) {
 		t.Fatalf("duplicate ack imm-1: %v", err)
 	}
 	assertStats(0, 0, 0, "after drain + duplicate ack")
+}
+
+func TestMemoryBuffer_SaturationDoesNotOvershootReadyDepth(t *testing.T) {
+	const capSize = 3
+	buf := NewMemoryBuffer(capSize)
+	defer buf.Close()
+
+	ctx := context.Background()
+	for i := 0; i < capSize; i++ {
+		if err := buf.Enqueue(ctx, &Message{ID: fmt.Sprintf("fill-%d", i)}); err != nil {
+			t.Fatalf("fill %d: %v", i, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if err := buf.Enqueue(ctx, &Message{ID: fmt.Sprintf("drop-%d-%d", worker, i)}); !errors.Is(err, ErrBufferFull) {
+					t.Errorf("expected ErrBufferFull, got %v", err)
+				}
+				st, _ := buf.Stats(ctx)
+				if st.Ready > capSize {
+					t.Errorf("readyDepth overshot capacity during 503 saturation: got %d > %d", st.Ready, capSize)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
 }

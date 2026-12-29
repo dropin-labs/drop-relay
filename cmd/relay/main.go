@@ -119,9 +119,12 @@ func runServer() {
 func runExportEnv(args []string) {
 	fs := flag.NewFlagSet("export-env", flag.ExitOnError)
 	configPath := fs.String("config", "", "Path to YAML configuration file")
+	defaultReadyz := fs.Bool("default-readyz-check-daemons", false, "Default readyz_check_daemons to true before applying YAML and environment overrides")
 	_ = fs.Parse(args)
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadWithLoadOptions(*configPath, config.LoadOptions{
+		DefaultReadyzCheckDaemons: *defaultReadyz,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[FATAL] Configuration validation failed: %v\n", err)
 		os.Exit(1)

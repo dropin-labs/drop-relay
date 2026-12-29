@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Image version tag (e.g. 0.2.0)'
+        description: 'Image version tag (leave empty to use Makefile VERSION)'
         required: false
-        default: '0.2.0'
+        default: ''
 
 permissions:
   contents: read
@@ -28,15 +28,25 @@ jobs:
 
       - name: Resolve build version
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            RAW="${{ github.event.release.tag_name }}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            RAW="${{ inputs.version }}"
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            RAW="$RELEASE_TAG"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            RAW="$INPUT_VERSION"
           else
-            RAW=$(awk -F'[? ]*=[ ]*' '/^VERSION/ {print $2; exit}' Makefile)
+            RAW=$(awk '/^VERSION[[:space:]]*\??=/ {print $NF; exit}' Makefile)
           fi
-          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+          VER="${RAW#v}"
+          if [[ ! "$VER" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid resolved version: ${VER}" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
       - name: Build Local Image for Vulnerability Audit
         uses: docker/build-push-action@v5
@@ -82,15 +92,25 @@ jobs:
 
       - name: Resolve build version
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            RAW="${{ github.event.release.tag_name }}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            RAW="${{ inputs.version }}"
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            RAW="$RELEASE_TAG"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            RAW="$INPUT_VERSION"
           else
-            RAW=$(awk -F'[? ]*=[ ]*' '/^VERSION/ {print $2; exit}' Makefile)
+            RAW=$(awk '/^VERSION[[:space:]]*\??=/ {print $NF; exit}' Makefile)
           fi
-          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+          VER="${RAW#v}"
+          if [[ ! "$VER" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid resolved version: ${VER}" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
       - name: Extract Docker metadata
         id: meta

@@ -76,16 +76,15 @@ COPY scripts/mail-ingest.sh /usr/local/bin/mail-ingest.sh
 
 RUN chmod +x /usr/local/bin/mail-entrypoint.sh /usr/local/bin/mail-ingest.sh /usr/local/bin/relay
 
-# Align container runtime default with documented crash-durable disk spool
-# and enable daemon readiness probes (Postfix + OpenDKIM) inside the container.
-ENV BUFFER_TYPE=disk \
-    READYZ_CHECK_DAEMONS=true
+# Container defaults are applied before YAML/env overrides inside mail-entrypoint.sh
+# (config.Load defaults BUFFER_TYPE=disk; export-env -default-readyz-check-daemons defaults READYZ_CHECK_DAEMONS=true)
+# so mounted YAML files are never silently shadowed by image-level ENV directives.
 
 # Port 25 (Inbound MX), Port 587 (SMTP Submission), Port 8080 (Ingestion HTTP API)
 EXPOSE 25 587 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD sh -c 'wget -qO /dev/null "http://127.0.0.1:${RELAY_PORT_HTTP:-8080}/readyz"' || exit 1
+    CMD sh -c 'PORT=$(cat /run/drop-relay.port 2>/dev/null || echo "${RELAY_PORT_HTTP:-8080}"); wget -qO /dev/null "http://127.0.0.1:${PORT}/readyz"' || exit 1
 
 STOPSIGNAL SIGTERM
 
