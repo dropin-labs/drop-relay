@@ -176,6 +176,7 @@ type mockSMTPServer struct {
 	ln       net.Listener
 	conns    atomic.Int32
 	msgs     atomic.Int32
+	quits    atomic.Int32
 	heloSeen sync.Map
 	mu       sync.Mutex
 	rcptResp func(attempt int) string
@@ -285,6 +286,7 @@ func (s *mockSMTPServer) handleConn(c net.Conn) {
 			s.msgs.Add(1)
 			_ = writeLine("250 OK queued")
 		case upper == "QUIT":
+			s.quits.Add(1)
 			_ = writeLine("221 Bye")
 			return
 		default:
@@ -572,5 +574,63 @@ func TestDispatcher_GracefulStopFinishesInFlightData(t *testing.T) {
 	}
 	if depth, _ := diskBuf.Depth(context.Background()); depth != 0 {
 		t.Fatalf("expected in-flight message to be Acked cleanly (depth=0), got depth=%d", depth)
+	}
+}
+
+func TestDispatcher_ClosesIdleSessionCleanlyAfterIdleTTL(t *testing.T) {
+	srv := startMockSMTPServer(t, false, nil)
+	buf := buffer.NewMemoryBuffer(16)
+	defer buf.Close()
+
+	cfg := &config.Config{
+		Domain:                "example.com",
+		Hostname:              "mail.example.com",
+		SubmissionHost:        srv.ln.Addr().String(),
+		DispatcherConcurrency: 1,
+		SMTPTimeout:           2 * time.Second,
+	}
+
+	disp := NewDispatcher(cfg, buf, 1)
+	disp.sessionIdleTTL = 120 * time.Millisecond
+	disp.Start()
+	defer disp.Stop(2 * time.Second)
+
+	// 1. Send first message -> opens pooled session
+	if err := buf.Enqueue(context.Background(), &buffer.Message{
+		ID: "idle_1", From: "a@example.com", To: []string{"b@example.com"}, Subject: "S1", Text: "Body 1",
+	}); err != nil {
+		t.Fatalf("Enqueue 1: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.msgs.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.msgs.Load() != 1 || srv.conns.Load() != 1 {
+		t.Fatalf("expected 1 msg on 1 conn, got msgs=%d conns=%d", srv.msgs.Load(), srv.conns.Load())
+	}
+
+	// 2. Stay idle past sessionIdleTTL -> worker must send clean QUIT proactively without needing a new message
+	deadline = time.Now().Add(2 * time.Second)
+	for srv.quits.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srv.quits.Load() != 1 {
+		t.Fatalf("expected worker to send clean QUIT after sessionIdleTTL, got quits=%d", srv.quits.Load())
+	}
+
+	// 3. Send second message -> worker seamlessly dials a fresh session and delivers
+	if err := buf.Enqueue(context.Background(), &buffer.Message{
+		ID: "idle_2", From: "a@example.com", To: []string{"b@example.com"}, Subject: "S2", Text: "Body 2",
+	}); err != nil {
+		t.Fatalf("Enqueue 2: %v", err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for srv.msgs.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.msgs.Load() != 2 || srv.conns.Load() != 2 {
+		t.Fatalf("expected 2 msgs across 2 conns after idle reap, got msgs=%d conns=%d", srv.msgs.Load(), srv.conns.Load())
 	}
 }

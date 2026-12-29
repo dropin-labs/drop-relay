@@ -161,10 +161,37 @@ func (d *Dispatcher) worker(_ int) {
 		default:
 		}
 
-		msg, err := d.buffer.Dequeue(d.ctx)
+		// When holding an open pooled SMTP session, bound Dequeue by remaining idle TTL
+		// so idle workers send a clean QUIT and release Postfix smtpd slots instead of
+		// pinning connections until Postfix's 5m smtpd_timeout fires.
+		dequeueCtx := d.ctx
+		var cancelDequeue context.CancelFunc
+		var idleBound bool
+		if sess != nil {
+			remaining := d.sessionIdleTTL - time.Since(sess.lastUsed)
+			if remaining <= 0 {
+				d.closeSession(sess)
+				sess = nil
+			} else {
+				dequeueCtx, cancelDequeue = context.WithTimeout(d.ctx, remaining)
+				idleBound = true
+			}
+		}
+
+		msg, err := d.buffer.Dequeue(dequeueCtx)
+		idleExpired := idleBound && dequeueCtx.Err() == context.DeadlineExceeded && d.ctx.Err() == nil
+		if cancelDequeue != nil {
+			cancelDequeue()
+		}
+
 		if err != nil {
 			if d.ctx.Err() != nil || errors.Is(err, buffer.ErrBufferClosed) {
 				return
+			}
+			if idleExpired {
+				d.closeSession(sess)
+				sess = nil
+				continue
 			}
 			// Idle or transient dequeue error: avoid holding stale connections indefinitely
 			if sess != nil && time.Since(sess.lastUsed) >= d.sessionIdleTTL {

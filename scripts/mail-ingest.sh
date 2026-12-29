@@ -26,7 +26,7 @@ if [[ -z "${INBOUND_WEBHOOK_URL:-}" ]]; then
     exit 0
 fi
 
-TMP_EML=$(mktemp /tmp/relay_inbound.XXXXXX.eml) || exit 75
+TMP_EML=$(mktemp /tmp/relay_inbound.eml.XXXXXX) || exit 75
 trap 'rm -f "$TMP_EML"' EXIT
 
 # Explicitly check cat exit status so /tmp ENOSPC returns EX_TEMPFAIL (75)

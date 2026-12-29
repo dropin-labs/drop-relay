@@ -137,12 +137,14 @@ jobs:
           }
           trap cleanup EXIT
 
-          echo "==> 1. Direct MX + 8-cap non-root relay + Postfix/OpenDKIM smoke test"
+          echo "==> 1. Direct MX + 8-cap non-root relay + Postfix/OpenDKIM + Alpine mail-ingest smoke test"
           docker run -d --name ci-smoke-direct "${CAPS[@]}" \
             -e RELAY_DOMAIN=example.com \
             -e RELAY_HOSTNAME=mail.example.com \
             -e RELAY_API_KEY=ci_smoke_key \
             -e SMTP_PASS=ci_smoke_pass \
+            -e INBOUND_WEBHOOK_URL=http://127.0.0.1:19090/hook \
+            -e RELAY_INTEGRITY_SECRET=ci_hmac_secret \
             "$IMAGE"
 
           READY=0
@@ -171,6 +173,34 @@ jobs:
             echo "$METRICS" | grep -q "^relay_queue_ready 0$"
             echo "$METRICS" | grep -q "^relay_queue_scheduled 0$"
           '
+
+          # Verify Alpine BusyBox mail-ingest.sh as user=nobody (guards against mktemp/awk/openssl regressions)
+          docker exec -i ci-smoke-direct sh -eu <<'INGEST_EOF'
+            printf 'From: sender@example.com\nTo: inbox@example.com\nSubject: CI Inbound Test\n\nHello Alpine BusyBox\n' > /tmp/ci_ingest_in.eml
+            EXPECTED_SIG=$(openssl dgst -sha256 -hmac "ci_hmac_secret" -hex /tmp/ci_ingest_in.eml | awk '{print $NF}')
+            (printf 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK' | nc -l -N -w 5 127.0.0.1 19090 > /tmp/ci_ingest_req.log) &
+            NC_PID=$!
+            sleep 0.3
+            if ! su-exec nobody:nobody /usr/local/bin/mail-ingest.sh sender@example.com inbox@example.com < /tmp/ci_ingest_in.eml 2>/tmp/ci_ingest.err; then
+              cat /tmp/ci_ingest.err
+              exit 1
+            fi
+            wait "$NC_PID" || true
+            test ! -s /tmp/ci_ingest.err
+            grep -qi "^X-Relay-Signature: ${EXPECTED_SIG}" /tmp/ci_ingest_req.log
+            grep -qi "^X-Relay-Sender: sender@example.com" /tmp/ci_ingest_req.log
+            grep -qi "^X-Relay-Recipient: inbox@example.com" /tmp/ci_ingest_req.log
+            test -z "$(find /tmp -maxdepth 1 -name 'relay_inbound.*' -print)"
+            rm -f /tmp/ci_ingest_in.eml /tmp/ci_ingest_req.log /tmp/ci_ingest.err
+          INGEST_EOF
+
+          # Allow at least 2 supervisor loop ticks and ensure Postfix status syslog flood is absent
+          sleep 5
+          if docker logs ci-smoke-direct 2>&1 | grep -q "the Postfix mail system is running"; then
+            echo "Unexpected Postfix status syslog spam detected in container logs"
+            docker logs ci-smoke-direct
+            exit 1
+          fi
 
           docker stop -t 15 ci-smoke-direct
           EXIT_CODE=$(docker inspect -f '{{.State.ExitCode}}' ci-smoke-direct)
@@ -244,7 +274,24 @@ jobs:
             test "$(cat /run/drop-relay.port)" = "9090"
             wget -qO- http://127.0.0.1:9090/healthz | grep -q "\"buffer_type\":\"memory\""
           '
-          docker stop -t 15 ci-smoke-yaml
+
+          # Verify supervisor detects Postfix master crash and exits non-zero cleanly
+          docker exec ci-smoke-yaml sh -c 'kill -9 $(pidof master)'
+          SUP_EXITED=0
+          for i in $(seq 1 10); do
+            if [ "$(docker inspect -f '{{.State.Running}}' ci-smoke-yaml)" = "false" ]; then
+              SUP_EXITED=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$SUP_EXITED" -ne 1 ]]; then
+            echo "Expected supervisor to exit when Postfix master was killed"
+            docker logs ci-smoke-yaml
+            exit 1
+          fi
+          SUP_CODE=$(docker inspect -f '{{.State.ExitCode}}' ci-smoke-yaml)
+          test "$SUP_CODE" != "0"
 
           if docker run --rm "${CAPS[@]}" -e RELAY_PORT_HTTP=invalid "$IMAGE" >/dev/null 2>&1; then
             echo "Expected container to fail fast on invalid RELAY_PORT_HTTP"

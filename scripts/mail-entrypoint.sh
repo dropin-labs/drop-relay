@@ -364,7 +364,40 @@ shutdown_handler() {
 
 trap 'shutdown_handler 0' SIGTERM SIGINT
 
-# Supervise all critical daemons (relay, Postfix master via fcntl-locked `postfix status`, and OpenDKIM).
+# Check Postfix master liveness directly via PID file + /proc/<pid>/status (with pidof fallback)
+# rather than invoking `postfix status` every 2s, which calls postlog and floods syslog with
+# "the Postfix mail system is running" (~43,200 lines/day), rotating out real mail logs.
+_pid_is_live_master() {
+    local p="$1"
+    local line="" name="" state=""
+    [[ -n "$p" && -r "/proc/${p}/status" ]] || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            Name:*)  name="${line#Name:}" ; name="${name//[[:space:]]/}" ;;
+            State:*) state="${line#State:}" ; state="${state#"${state%%[![:space:]]*}"}" ;;
+        esac
+        [[ -n "$name" && -n "$state" ]] && break
+    done < "/proc/${p}/status" 2>/dev/null || return 1
+    [[ "$name" == "master" && "$state" != Z* && "$state" != X* ]]
+}
+
+postfix_master_alive() {
+    local mpid="" p=""
+    if [[ -r /var/spool/postfix/pid/master.pid ]]; then
+        read -r mpid < /var/spool/postfix/pid/master.pid || true
+    fi
+    if _pid_is_live_master "$mpid"; then
+        return 0
+    fi
+    for p in $(pidof master 2>/dev/null || true); do
+        if _pid_is_live_master "$p"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Supervise all critical daemons (relay, Postfix master, and OpenDKIM).
 # If any critical service dies unexpectedly, cleanly stop survivors and exit non-zero so the container restarts.
 while true; do
     if ! kill -0 "$RELAY_PID" 2>/dev/null; then
@@ -372,7 +405,7 @@ while true; do
         echo "[FATAL] drop-relay Go daemon exited unexpectedly. Stopping container services..."
         shutdown_handler 1
     fi
-    if ! postfix status >/dev/null 2>&1; then
+    if ! postfix_master_alive; then
         echo "[FATAL] Postfix master daemon is not running. Stopping container services..."
         shutdown_handler 1
     fi
