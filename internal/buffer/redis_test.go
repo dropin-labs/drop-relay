@@ -4400,7 +4400,6 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 		}
 		// Simulate abort right after HDEL meta, right BEFORE barrier_del_commit decrements valid-integer acc_stream!
 		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
-		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_seq", 1).Err()
 		_ = b2.client.HDel(ctx, b2.keys.payloads, mDel2.ID).Err()
 		_ = b2.client.XAck(ctx, b2.keys.stream, b2.group, gotDel2.AckToken).Err()
 		_ = b2.client.XDel(ctx, b2.keys.stream, gotDel2.AckToken).Err()
@@ -4516,7 +4515,6 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 		}
 		// Simulate abort right before acc_scheduled -b (acc_scheduled remains a valid overstated integer!).
 		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
-		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_seq", 1).Err()
 		_ = b2.client.HDel(ctx, b2.keys.payloads, sDel2.ID).Err()
 		_ = b2.client.ZRem(ctx, b2.keys.delayed, sDel2.ID).Err()
 		_ = b2.client.HDel(ctx, b2.keys.meta, sDel2.ID).Err()
@@ -4637,7 +4635,6 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 			t.Fatalf("chunk gen2: swept=%d err=%v", swept, err)
 		}
 		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
-		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_seq", 1).Err()
 		_ = b2.client.HDel(ctx, b2.keys.payloads, dDel2.MessageID).Err()
 		_ = b2.client.XDel(ctx, b2.keys.dlq, dDel2.DLQStreamID).Err()
 		_ = b2.client.HDel(ctx, b2.keys.meta, dDel2.MessageID).Err()
@@ -4693,7 +4690,6 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 		}
 		// Simulate failure right after barrier_del_begin (recon_del_dirty=1), before any deletion executed.
 		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
-		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_seq", 1).Err()
 
 		if fin, err := reconcileBytesScript.Run(ctx, b1.client,
 			[]string{b1.keys.meta, b1.keys.bytes},
@@ -4741,7 +4737,6 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 		}
 		// Simulate abort after recon_del_dirty=1, HDEL payloads, ZREM delayed, BEFORE HDEL meta!
 		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
-		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_seq", 1).Err()
 		_ = b2.client.HDel(ctx, b2.keys.payloads, sHalf.ID).Err()
 		_ = b2.client.ZRem(ctx, b2.keys.delayed, sHalf.ID).Err()
 
@@ -4814,7 +4809,6 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 			// Step 1-2: Instance A encounters partial Ack failure AFTER deleting payload + stream entry,
 			//           BEFORE deleting meta[mAck] -> recon_del_dirty == 1, orphan meta[mAck] remains!
 			_ = b1.client.HIncrBy(ctx, b1.keys.bytes, "recon_del_dirty", 1).Err()
-			_ = b1.client.HIncrBy(ctx, b1.keys.bytes, "recon_del_seq", 1).Err()
 			_ = b1.client.HDel(ctx, b1.keys.payloads, mAck.ID).Err()
 			_ = b1.client.XAck(ctx, b1.keys.stream, b1.group, gotAck.AckToken).Err()
 			_ = b1.client.XDel(ctx, b1.keys.stream, gotAck.AckToken).Err()
@@ -4919,7 +4913,6 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 
 			// Instance A partial cancel failure BEFORE HDEL meta -> orphan meta[sCancel] + recon_del_dirty=1!
 			_ = b1.client.HIncrBy(ctx, b1.keys.bytes, "recon_del_dirty", 1).Err()
-			_ = b1.client.HIncrBy(ctx, b1.keys.bytes, "recon_del_seq", 1).Err()
 			_ = b1.client.HDel(ctx, b1.keys.payloads, sCancel.ID).Err()
 			_ = b1.client.ZRem(ctx, b1.keys.delayed, sCancel.ID).Err()
 
@@ -5001,9 +4994,8 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 			t.Fatalf("chunk gen1: swept=%d err=%v", swept, err)
 		}
 
-		// Interrupted deletion leaves recon_del_dirty=1, recon_del_seq=1, and orphan meta[mHalf].
+		// Interrupted deletion leaves recon_del_dirty=1 and orphan meta[mHalf].
 		_ = b1.client.HIncrBy(ctx, b1.keys.bytes, "recon_del_dirty", 1).Err()
-		_ = b1.client.HIncrBy(ctx, b1.keys.bytes, "recon_del_seq", 1).Err()
 		_ = b1.client.HDel(ctx, b1.keys.payloads, mHalf.ID).Err()
 		_ = b1.client.XAck(ctx, b1.keys.stream, b1.group, gotHalf.AckToken).Err()
 		_ = b1.client.XDel(ctx, b1.keys.stream, gotHalf.AckToken).Err()
@@ -5020,23 +5012,23 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 			t.Fatalf("abort() MUST NOT clear recon_del_dirty! got %d", dirty)
 		}
 
-		// 2. Direct blind start (clearDelSeq=-1) and mismatched-epoch start (clearDelSeq=999) MUST both refuse (-2)
+		// 2. Blind start (-1,-1), stale-dirty start (0,0), and stale-epoch start (1,999) MUST all refuse (-2)
 		//    and preserve recon_del_dirty=1!
-		for _, seqArg := range []int64{-1, 999} {
+		for _, casPair := range [][2]int64{{-1, -1}, {0, 0}, {1, 999}} {
 			res, err := reconcileBytesScript.Run(ctx, b2.client,
 				[]string{b2.keys.meta, b2.keys.bytes},
-				"start", b2.consumerName, int64(15000), seqArg,
+				"start", b2.consumerName, int64(15000), casPair[0], casPair[1],
 			).Int64Slice()
-			if err != nil || len(res) < 3 || res[0] != -2 || res[2] != 1 {
-				t.Fatalf("start(clearDelSeq=%d) must refuse with {-2, _, 1}, got %v err=%v", seqArg, res, err)
+			if err != nil || len(res) < 4 || res[0] != -2 || res[2] != 1 || res[3] != 0 {
+				t.Fatalf("start(cas=%v) must refuse with {-2, _, 1, 0}, got %v err=%v", casPair, res, err)
 			}
 			if dirty, _ := b2.client.HGet(ctx, b2.keys.bytes, "recon_del_dirty").Int64(); dirty != 1 {
-				t.Fatalf("refused start(clearDelSeq=%d) cleared recon_del_dirty! got %d", seqArg, dirty)
+				t.Fatalf("refused start(cas=%v) cleared recon_del_dirty! got %d", casPair, dirty)
 			}
 		}
 
 		// 3. b2.reconcileBytes(ctx, true) automatically escalates to reconcileEntriesOnly, removes orphan
-		//    meta[mHalf], clears recon_del_dirty via matching CAS delSeq=1, and commits exact bKeep!
+		//    meta[mHalf], clears recon_del_dirty via matching CAS (dirty=1, epoch=0), and commits exact bKeep!
 		if _, err := b2.reconcileBytes(ctx, true); err != nil {
 			t.Fatalf("b2.reconcileBytes escalated cleanup failed: %v", err)
 		}
@@ -5046,7 +5038,282 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 		if gotB := getRedisBucketBytes(t, b2, "stream"); gotB != bKeep {
 			t.Fatalf("expected exact stream bytes=%d after abort+escalated sweep, got %d", bKeep, gotB)
 		}
+		if ep, _ := b2.client.HGet(ctx, b2.keys.bytes, "recon_del_clear_epoch").Int64(); ep < 1 {
+			t.Fatalf("expected recon_del_clear_epoch >= 1 after clearing dirty=1, got %d", ep)
+		}
 		assertRepeatedExact(t, b1, b2, "stream", bKeep)
+	})
+
+	// 7. Rev 8 Pre-Sweep Entry-Discovery Window, Healthy Deletion Invisibility, and ABA Epoch CAS:
+	//    Proves terminal deletions are unconditionally observable during Reconcile's pre-sweep entry-discovery
+	//    phase (when recon_in_progress == '0'), healthy deletions never leave dirty markers or cause CAS
+	//    starvation, and (recon_del_dirty, recon_del_clear_epoch) CAS rejects ABA (1 -> 0 -> 1) races.
+	t.Run("pre_sweep_entry_discovery_deletion_and_aba_two_instances", func(t *testing.T) {
+		// 7A: Instance A pauses in reconcileEntriesOnly right AFTER processing mTarget's metadata (no byte
+		//     sweep active yet!). Instance B performs a partially failed deletion on mTarget leaving orphan
+		//     meta[mTarget] behind, while also executing healthy Acks (proving zero dirty leakage / starvation).
+		t.Run("pre_sweep_discovery_partial_deletion_detected_and_converged", func(t *testing.T) {
+			ns := uniqueTestNamespace(t, "rt05j_rev8_presweep")
+			b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+			b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+
+			mKeep := sampleTestMsg("rev8_keep", 320)
+			mTarget := sampleTestMsg("rev8_target_presweep", 540)
+			mHealthy1 := sampleTestMsg("rev8_healthy1", 210)
+			mHealthy2 := sampleTestMsg("rev8_healthy2", 220)
+			for _, m := range []*Message{mKeep, mTarget, mHealthy1, mHealthy2} {
+				if err := b1.Enqueue(ctx, m); err != nil {
+					t.Fatalf("Enqueue %s: %v", m.ID, err)
+				}
+			}
+			bKeep := readPayloadBytes(t, b1, mKeep.ID)
+			bTarget := readPayloadBytes(t, b1, mTarget.ID)
+
+			// Dequeue all 4 so mTarget, mHealthy1, mHealthy2 are in b2's PEL and mKeep stays in b1's PEL.
+			gotKeep, err := b1.Dequeue(ctx)
+			if err != nil || gotKeep.ID != mKeep.ID {
+				t.Fatalf("b1.Dequeue mKeep: %+v err=%v", gotKeep, err)
+			}
+			gotTarget, err := b2.Dequeue(ctx)
+			if err != nil || gotTarget.ID != mTarget.ID {
+				t.Fatalf("b2.Dequeue mTarget: %+v err=%v", gotTarget, err)
+			}
+			gotH1, err := b2.Dequeue(ctx)
+			if err != nil || gotH1.ID != mHealthy1.ID {
+				t.Fatalf("b2.Dequeue mHealthy1: %+v err=%v", gotH1, err)
+			}
+			gotH2, err := b2.Dequeue(ctx)
+			if err != nil || gotH2.ID != mHealthy2.ID {
+				t.Fatalf("b2.Dequeue mHealthy2: %+v err=%v", gotH2, err)
+			}
+
+			// Pre-condition: NO byte sweep active!
+			if inProg, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_in_progress").Result(); inProg == "1" {
+				t.Fatalf("expected no active sweep before pre-sweep test")
+			}
+
+			targetScanned := make(chan struct{})
+			releaseB1 := make(chan struct{})
+			var pauseOnce sync.Once
+			b1Done := make(chan error, 1)
+
+			// Instance A starts Reconcile() and pauses IMMEDIATELY after scanning mTarget (still pre-sweep!).
+			go func() {
+				_, rErr := b1.reconcileWithHooks(ctx, func(msgID, action string) {
+					if msgID == mTarget.ID && action == "ok" {
+						pauseOnce.Do(func() {
+							close(targetScanned)
+							<-releaseB1
+						})
+					}
+				})
+				b1Done <- rErr
+			}()
+
+			<-targetScanned
+			// Confirm NO byte sweep has started yet!
+			if inProg, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_in_progress").Result(); inProg == "1" {
+				close(releaseB1)
+				t.Fatalf("byte sweep unexpectedly active during entry-discovery pause!")
+			}
+
+			// 1. Healthy Ack on mHealthy1 while recon_in_progress=='0' MUST leave recon_del_dirty == 0!
+			if err := b2.Ack(ctx, gotH1.ReceiptID()); err != nil {
+				close(releaseB1)
+				t.Fatalf("healthy b2.Ack mHealthy1: %v", err)
+			}
+			if dirty, _ := b2.client.HGet(ctx, b2.keys.bytes, "recon_del_dirty").Int64(); dirty != 0 {
+				close(releaseB1)
+				t.Fatalf("healthy Ack without active sweep left recon_del_dirty=%d, want 0", dirty)
+			}
+
+			// 2. Instance B performs a partially failed deletion on mTarget WHILE recon_in_progress=='0':
+			//    barrier_del_begin unconditionally increments recon_del_dirty (0 -> 1), payload & stream
+			//    entry are deleted, and script aborts BEFORE HDEL meta[mTarget] and barrier_del_commit!
+			_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
+			_ = b2.client.HDel(ctx, b2.keys.payloads, mTarget.ID).Err()
+			_ = b2.client.XAck(ctx, b2.keys.stream, b2.group, gotTarget.AckToken).Err()
+			_ = b2.client.XDel(ctx, b2.keys.stream, gotTarget.AckToken).Err()
+
+			// 3. Another healthy Ack (mHealthy2) while recon_del_dirty==1 MUST transition 1 -> 2 -> 1
+			//    atomically (no net bump, zero CAS starvation!).
+			if err := b2.Ack(ctx, gotH2.ReceiptID()); err != nil {
+				close(releaseB1)
+				t.Fatalf("healthy b2.Ack mHealthy2 during dirty=1: %v", err)
+			}
+			if dirty, _ := b2.client.HGet(ctx, b2.keys.bytes, "recon_del_dirty").Int64(); dirty != 1 {
+				close(releaseB1)
+				t.Fatalf("healthy Ack during dirty=1 altered recon_del_dirty to %d, want 1", dirty)
+			}
+
+			// Release Instance A: its first start(clearDirty=0, clearEpoch=0) MUST be rejected (-2) because
+			// curDirty==1 != 0, escalating to a second entry-cleanup pass that removes orphan meta[mTarget]
+			// BEFORE clearing recon_del_dirty via CAS (1, 0) and committing exact bKeep!
+			close(releaseB1)
+			if err := <-b1Done; err != nil {
+				t.Fatalf("b1.reconcileWithHooks failed: %v", err)
+			}
+
+			if ex, _ := b1.client.HExists(ctx, b1.keys.meta, mTarget.ID).Result(); ex {
+				t.Fatalf("orphan meta tombstone %s survived pre-sweep deletion detection!", mTarget.ID)
+			}
+			if gotB := getRedisBucketBytes(t, b1, "stream"); gotB != bKeep {
+				t.Fatalf("stream bytes after pre-sweep deletion recovery mismatch: got=%d want=%d (overstated=%d)",
+					gotB, bKeep, bKeep+bTarget)
+			}
+			if dirty, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_del_dirty").Int64(); dirty != 0 {
+				t.Fatalf("expected recon_del_dirty=0 after convergence, got %d", dirty)
+			}
+			if ep, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_del_clear_epoch").Int64(); ep < 1 {
+				t.Fatalf("expected recon_del_clear_epoch >= 1 after clearing pre-sweep dirty failure, got %d", ep)
+			}
+
+			// Repeated reconciliations across BOTH instances verify 0 drift!
+			assertRepeatedExact(t, b2, b1, "stream", bKeep)
+			if err := b1.Ack(ctx, gotKeep.ReceiptID()); err != nil {
+				t.Fatalf("Ack mKeep: %v", err)
+			}
+			assertRepeatedExact(t, b1, b2, "stream", 0)
+		})
+
+		// 7B: Unmodified healthy Ack, CancelScheduled, and PurgeDLQ with NO active sweep all leave recon_del_dirty==0!
+		t.Run("healthy_deletions_without_active_sweep_leave_zero_dirty_marker", func(t *testing.T) {
+			b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05j_rev8_clean"), RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+			// Healthy Ack
+			m1 := sampleTestMsg("clean_ack", 128)
+			if err := b.Enqueue(ctx, m1); err != nil {
+				t.Fatalf("Enqueue m1: %v", err)
+			}
+			g1, err := b.Dequeue(ctx)
+			if err != nil {
+				t.Fatalf("Dequeue m1: %v", err)
+			}
+			if err := b.Ack(ctx, g1.ReceiptID()); err != nil {
+				t.Fatalf("Ack m1: %v", err)
+			}
+			if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Int64(); d != 0 {
+				t.Fatalf("healthy Ack left recon_del_dirty=%d", d)
+			}
+			// Healthy CancelScheduled
+			m2 := sampleTestMsg("clean_cancel", 128)
+			m2.SendAt = time.Now().UTC().Add(time.Hour)
+			if err := b.Enqueue(ctx, m2); err != nil {
+				t.Fatalf("Enqueue m2: %v", err)
+			}
+			if err := b.Ack(ctx, m2.ID); err != nil {
+				t.Fatalf("Cancel m2: %v", err)
+			}
+			if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Int64(); d != 0 {
+				t.Fatalf("healthy CancelScheduled left recon_del_dirty=%d", d)
+			}
+			// Healthy PurgeDLQ
+			m3 := sampleTestMsg("clean_purge", 128)
+			if err := b.Enqueue(ctx, m3); err != nil {
+				t.Fatalf("Enqueue m3: %v", err)
+			}
+			g3, err := b.Dequeue(ctx)
+			if err != nil {
+				t.Fatalf("Dequeue m3: %v", err)
+			}
+			if err := b.Nack(ctx, g3.ReceiptID(), MarkPermanent(errors.New("550 perm"))); !IsPermanent(err) {
+				t.Fatalf("Nack perm m3: %v", err)
+			}
+			dlq, err := b.ListDLQ(ctx, 10)
+			if err != nil || len(dlq) != 1 {
+				t.Fatalf("ListDLQ: %+v err=%v", dlq, err)
+			}
+			if err := b.PurgeDLQEntry(ctx, dlq[0].DLQStreamID); err != nil {
+				t.Fatalf("PurgeDLQEntry: %v", err)
+			}
+			if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Int64(); d != 0 {
+				t.Fatalf("healthy PurgeDLQ left recon_del_dirty=%d", d)
+			}
+		})
+
+		// 7C: ABA cycle (dirty: 1 -> 0 -> 1 while epoch: 0 -> 1) MUST be caught by recon_del_clear_epoch CAS!
+		t.Run("aba_epoch_cas_rejects_stale_cleanup_after_peer_clear_and_new_failure", func(t *testing.T) {
+			ns := uniqueTestNamespace(t, "rt05j_rev8_aba")
+			b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+			b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+
+			sKeep := sampleTestMsg("aba_keep", 240)
+			sKeep.SendAt = time.Now().UTC().Add(time.Hour)
+			sFail1 := sampleTestMsg("aba_fail1", 300)
+			sFail1.SendAt = time.Now().UTC().Add(time.Hour)
+			sFail2 := sampleTestMsg("aba_fail2", 350)
+			sFail2.SendAt = time.Now().UTC().Add(time.Hour)
+			for _, m := range []*Message{sKeep, sFail1, sFail2} {
+				if err := b1.Enqueue(ctx, m); err != nil {
+					t.Fatalf("Enqueue %s: %v", m.ID, err)
+				}
+			}
+			bKeep := readPayloadBytes(t, b1, sKeep.ID)
+
+			// Failure #1 -> (dirty=1, epoch=0).
+			_ = b1.client.HIncrBy(ctx, b1.keys.bytes, "recon_del_dirty", 1).Err()
+			_ = b1.client.HDel(ctx, b1.keys.payloads, sFail1.ID).Err()
+			_ = b1.client.ZRem(ctx, b1.keys.delayed, sFail1.ID).Err()
+
+			// Instance A snapshots (dirty=1, epoch=0) before Instance B finishes cleaning Failure #1.
+			snapDirtyA, snapEpochA, err := b1.readDeletionDirtyState(ctx)
+			if err != nil || snapDirtyA != 1 || snapEpochA != 0 {
+				t.Fatalf("unexpected A snapshot: dirty=%d epoch=%d err=%v", snapDirtyA, snapEpochA, err)
+			}
+
+			// Instance B runs full Reconcile(), cleans sFail1, clears dirty -> 0, and advances epoch 0 -> 1!
+			if _, err := b2.Reconcile(ctx); err != nil {
+				t.Fatalf("b2.Reconcile Failure #1: %v", err)
+			}
+			if d, ep, _ := b2.readDeletionDirtyState(ctx); d != 0 || ep != 1 {
+				t.Fatalf("expected (dirty=0, epoch=1) after b2 cleaned Failure #1, got (%d, %d)", d, ep)
+			}
+
+			// Failure #2 now occurs on sFail2 -> (dirty=1, epoch=1) (ABA: dirty is 1 again!).
+			_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
+			_ = b2.client.HDel(ctx, b2.keys.payloads, sFail2.ID).Err()
+			_ = b2.client.ZRem(ctx, b2.keys.delayed, sFail2.ID).Err()
+
+			// Instance A attempts start with stale ABA snapshot (clearDirty=1, clearEpoch=0):
+			// MUST be rejected with {-2, _, 1, 1} because epoch 0 != 1!
+			abaRes, err := reconcileBytesScript.Run(ctx, b1.client,
+				[]string{b1.keys.meta, b1.keys.bytes},
+				"start", b1.consumerName, int64(15000), snapDirtyA, snapEpochA,
+			).Int64Slice()
+			if err != nil || len(abaRes) < 4 || abaRes[0] != -2 || abaRes[2] != 1 || abaRes[3] != 1 {
+				t.Fatalf("expected ABA start(1,0) rejection {-2, _, 1, 1}, got %v err=%v", abaRes, err)
+			}
+			if d, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_del_dirty").Int64(); d != 1 {
+				t.Fatalf("ABA rejection MUST preserve recon_del_dirty=1, got %d", d)
+			}
+
+			// Now Instance A runs reconcileBytes(ctx, true) -> escalates, deletes sFail2 tombstone,
+			// clears via matching CAS (1, 1) -> epoch=2, and commits exact bKeep!
+			if _, err := b1.reconcileBytes(ctx, true); err != nil {
+				t.Fatalf("b1.reconcileBytes after ABA failed: %v", err)
+			}
+			if ex, _ := b1.client.HExists(ctx, b1.keys.meta, sFail2.ID).Result(); ex {
+				t.Fatalf("expected sFail2 orphan tombstone deleted after ABA escalation")
+			}
+			if d, ep, _ := b1.readDeletionDirtyState(ctx); d != 0 || ep != 2 {
+				t.Fatalf("expected (dirty=0, epoch=2) after ABA recovery, got (%d, %d)", d, ep)
+			}
+			assertRepeatedExact(t, b1, b2, "scheduled", bKeep)
+		})
 	})
 }
 

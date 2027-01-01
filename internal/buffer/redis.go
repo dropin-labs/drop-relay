@@ -300,30 +300,31 @@ local function barrier_add(bytes_key, m, bucket, delta)
 end
 
 -- Failure-safe two-phase deletion barrier bracket for terminal deletions (Ack, CancelScheduled, PurgeDLQ).
--- Arming recon_del_dirty (and advancing monotonic recon_del_seq) BEFORE any destructive mutation and
--- disarming recon_del_dirty ONLY AFTER the active sweep accumulator (acc_<bucket>) is adjusted guarantees
--- that a partial Lua failure at ANY point in the deletion leaves recon_del_dirty > 0. Evidence of that
--- unfinished deletion is preserved across unrelated partial-entry repairs and sweep aborts until a full
--- entry-discovery & tombstone-cleanup pass resolves all orphan tombstones at the matching recon_del_seq.
+-- Arming recon_del_dirty UNCONDITIONALLY BEFORE any destructive mutation (even when no byte sweep is
+-- currently active, e.g. during Reconcile's pre-sweep entry-discovery phase) and disarming it ONLY AFTER
+-- deleting metadata and adjusting acc_<bucket> guarantees:
+--   1. Every successful deletion transitions recon_del_dirty as d -> d+1 -> d within one atomic Lua script,
+--      so healthy deletions are completely invisible to peers and NEVER leave dirty markers or cause CAS starvation.
+--   2. Every partially failed deletion (during active sweep, pre-sweep entry discovery, or idle steady state)
+--      permanently increments recon_del_dirty by +1 (d -> d+1).
+--   3. Combined with monotonic recon_del_clear_epoch (incremented ONLY when start clears recon_del_dirty > 0 -> 0),
+--      the (recon_del_dirty, recon_del_clear_epoch) CAS in start prevents both pre-sweep missed deletions and ABA.
 local function barrier_del_begin(bytes_key, m)
 	if not m then
-		return 0
+		return 0, false
 	end
-	local gen = recon_active_gen(bytes_key)
-	if gen > 0 then
-		redis.call('HINCRBY', bytes_key, 'recon_del_dirty', 1)
-		redis.call('HINCRBY', bytes_key, 'recon_del_seq', 1)
-	end
-	return gen
+	redis.call('HINCRBY', bytes_key, 'recon_del_dirty', 1)
+	return recon_active_gen(bytes_key), true
 end
 
-local function barrier_del_commit(bytes_key, m, bucket, delta, active_gen)
-	if active_gen and active_gen > 0 then
-		if m and delta and delta > 0 and bucket and bucket ~= '' and tonumber(m['rg'] or '0') == active_gen then
-			redis.call('HINCRBY', bytes_key, 'acc_' .. bucket, -delta)
-		end
-		redis.call('HINCRBY', bytes_key, 'recon_del_dirty', -1)
+local function barrier_del_commit(bytes_key, m, bucket, delta, active_gen, armed)
+	if not armed then
+		return
 	end
+	if active_gen and active_gen > 0 and m and delta and delta > 0 and bucket and bucket ~= '' and tonumber(m['rg'] or '0') == active_gen then
+		redis.call('HINCRBY', bytes_key, 'acc_' .. bucket, -delta)
+	end
+	redis.call('HINCRBY', bytes_key, 'recon_del_dirty', -1)
 end
 
 local function barrier_move(bytes_key, m, from_bucket, to_bucket, delta)
@@ -544,7 +545,7 @@ if msgID ~= '' then
 	end
 end
 
-local activeGen = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed = barrier_del_begin(KEYS[4], m)
 if msgID ~= '' then
 	-- Delete payload BEFORE meta so interrupted deletion can never be mistaken for an active message.
 	redis.call('HDEL', KEYS[2], msgID)
@@ -553,7 +554,7 @@ redis.call('XACK', KEYS[1], group, sid)
 redis.call('XDEL', KEYS[1], sid)
 if msgID ~= '' then
 	redis.call('HDEL', KEYS[3], msgID)
-	barrier_del_commit(KEYS[4], m, bucket, b, activeGen)
+	barrier_del_commit(KEYS[4], m, bucket, b, activeGen, delArmed)
 	decr_bytes(KEYS[4], bucket, b)
 end
 return 1
@@ -579,12 +580,12 @@ if m['bucket'] ~= 'scheduled' then
 end
 
 local b = tonumber(m['payload_bytes']) or 0
-local activeGen = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed = barrier_del_begin(KEYS[4], m)
 -- Delete payload FIRST (memory-freeing): any partial cancel lacks payload and reconciles as deletion, never resurrection.
 redis.call('HDEL', KEYS[2], msgID)
 redis.call('ZREM', KEYS[1], msgID)
 redis.call('HDEL', KEYS[3], msgID)
-barrier_del_commit(KEYS[4], m, 'scheduled', b, activeGen)
+barrier_del_commit(KEYS[4], m, 'scheduled', b, activeGen, delArmed)
 decr_bytes(KEYS[4], 'scheduled', b)
 return 1
 `)
@@ -806,7 +807,7 @@ if msgID ~= '' then
 	end
 end
 
-local activeGen = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed = barrier_del_begin(KEYS[4], m)
 if msgID ~= '' then
 	-- Delete payload FIRST so an interrupted purge never leaves a resurrectable payload.
 	redis.call('HDEL', KEYS[2], msgID)
@@ -814,7 +815,7 @@ end
 redis.call('XDEL', KEYS[1], did)
 if msgID ~= '' then
 	redis.call('HDEL', KEYS[3], msgID)
-	barrier_del_commit(KEYS[4], m, bucket, b, activeGen)
+	barrier_del_commit(KEYS[4], m, bucket, b, activeGen, delArmed)
 	decr_bytes(KEYS[4], bucket, b)
 end
 return 1
@@ -1188,12 +1189,12 @@ return 'ok'
 //
 // KEYS: [meta, bytes]
 // ARGV:
-//   mode='start':  ['start', owner, leaseTTLMs, clearDelSeq] -> {1, gen, 0} (acquired),
-//                                                               {0, activeGen, remMs} (healthy peer active), or
-//                                                               {-2, curGen, delSeq} (recon_del_dirty > 0: full tombstone cleanup required)
-//   mode='chunk':  ['chunk', gen, owner, id1..id64]          -> sweptCount (>=0), -1 (fenced), or -2 (deletion-dirty invalidated); hard-rejects >64 IDs
-//   mode='finish': ['finish', gen, owner]                    -> 1 (repaired), 0 (exact), -1 (fenced), or -2 (deletion-dirty invalidated)
-//   mode='abort':  ['abort', gen, owner]                     -> 1 (aborted) or 0 (not active owner); NEVER clears recon_del_dirty
+//   mode='start':  ['start', owner, leaseTTLMs, clearDirty, clearEpoch] -> {1, gen, 0, 0} (acquired),
+//                                                                          {0, activeGen, remMs, 0} (healthy peer active), or
+//                                                                          {-2, curGen, curDirty, curEpoch} (unresolved deletion tombstones)
+//   mode='chunk':  ['chunk', gen, owner, id1..id64]                     -> sweptCount (>=0), -1 (fenced), or -2 (deletion-dirty invalidated); hard-rejects >64 IDs
+//   mode='finish': ['finish', gen, owner]                               -> 1 (repaired), 0 (exact), -1 (fenced), or -2 (deletion-dirty invalidated)
+//   mode='abort':  ['abort', gen, owner]                                -> 1 (aborted) or 0 (not active owner); NEVER clears recon_del_dirty
 var reconcileBytesScript = redis.NewScript(luaHelpers + `
 local err = check_type(KEYS[1], 'hash') or check_type(KEYS[2], 'hash')
 if err then return err end
@@ -1203,36 +1204,42 @@ local mode = ARGV[1]
 if mode == 'start' then
 	local owner = ARGV[2] or ''
 	local leaseTTLMs = tonumber(ARGV[3]) or 15000
-	local clearDelSeq = tonumber(ARGV[4])
-	if clearDelSeq == nil then
-		clearDelSeq = -1
+	local clearDirty = tonumber(ARGV[4])
+	local clearEpoch = tonumber(ARGV[5])
+	if clearDirty == nil then
+		clearDirty = -1
+	end
+	if clearEpoch == nil then
+		clearEpoch = -1
 	end
 	if leaseTTLMs < 100 then
 		leaseTTLMs = 100
 	end
 	local nowMs = redis_now_ms()
 	local curGen = tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0
-	local dirty = tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0
-	local delSeq = tonumber(redis.call('HGET', KEYS[2], 'recon_del_seq') or '0') or 0
-	if dirty > 0 then
-		if clearDelSeq < 0 or clearDelSeq ~= delSeq then
-			-- Unresolved deletion tombstones may exist: invalidate any active sweep WITHOUT
-			-- clearing recon_del_dirty and require full entry-cleanup at matching delSeq first.
+	local curDirty = tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0
+	local curEpoch = tonumber(redis.call('HGET', KEYS[2], 'recon_del_clear_epoch') or '0') or 0
+	local nextEpoch = curEpoch
+	if curDirty > 0 then
+		if clearDirty < 0 or clearDirty ~= curDirty or clearEpoch ~= curEpoch then
+			-- Unresolved deletion tombstones exist that were not covered by caller's full entry scan
+			-- (including partial deletions that began during pre-sweep entry discovery or after an ABA reset).
 			if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
 				redis.call('HSET', KEYS[2],
 					'recon_gen', tostring(curGen + 1),
 					'recon_in_progress', '0',
 					'recon_owner', '')
 			end
-			return {-2, curGen, delSeq}
+			return {-2, curGen, curDirty, curEpoch}
 		end
+		nextEpoch = curEpoch + 1
 	elseif redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
 		local hb = tonumber(redis.call('HGET', KEYS[2], 'recon_heartbeat_ms') or '0') or 0
 		local ageMs = nowMs - hb
 		if curGen > 0 and ageMs < leaseTTLMs then
 			local remMs = leaseTTLMs - ageMs
 			if remMs < 1 then remMs = 1 end
-			return {0, curGen, remMs}
+			return {0, curGen, remMs, 0}
 		end
 	end
 	local gen = curGen + 1
@@ -1243,10 +1250,11 @@ if mode == 'start' then
 		'recon_started_ms', tostring(nowMs),
 		'recon_heartbeat_ms', tostring(nowMs),
 		'recon_del_dirty', '0',
+		'recon_del_clear_epoch', tostring(nextEpoch),
 		'acc_stream', '0',
 		'acc_scheduled', '0',
 		'acc_dlq', '0')
-	return {1, gen, 0}
+	return {1, gen, 0, 0}
 end
 
 if mode == 'chunk' then
@@ -2665,20 +2673,40 @@ func (b *RedisBuffer) PurgeDLQBefore(ctx context.Context, cutoff time.Time) (int
 // replay, retry, promote, enqueue, pointer, and byte-bucket discrepancies without racing
 // concurrent producers or workers.
 func (b *RedisBuffer) Reconcile(ctx context.Context) (map[string]int, error) {
-	// Snapshot monotonic recon_del_seq BEFORE entry discovery/cleanup so Step 7 can atomically
-	// clear recon_del_dirty via CAS only if no newer partial deletion started after our scan.
-	delSeqBefore, seqErr := b.client.HGet(ctx, b.keys.bytes, "recon_del_seq").Int64()
-	if seqErr != nil && !errors.Is(seqErr, redis.Nil) {
-		return make(map[string]int), fmt.Errorf("reconcile read del seq %s: %w", b.keys.bytes, seqErr)
+	return b.reconcileWithHooks(ctx, nil)
+}
+
+func (b *RedisBuffer) readDeletionDirtyState(ctx context.Context) (dirty int64, epoch int64, err error) {
+	vals, err := b.client.HMGet(ctx, b.keys.bytes, "recon_del_dirty", "recon_del_clear_epoch").Result()
+	if err != nil {
+		return 0, 0, err
+	}
+	parseAt := func(i int) int64 {
+		if i >= len(vals) || vals[i] == nil {
+			return 0
+		}
+		v, _ := strconv.ParseInt(fmt.Sprint(vals[i]), 10, 64)
+		return v
+	}
+	return parseAt(0), parseAt(1), nil
+}
+
+func (b *RedisBuffer) reconcileWithHooks(ctx context.Context, onEntry func(msgID, action string)) (map[string]int, error) {
+	// Snapshot (recon_del_dirty, recon_del_clear_epoch) BEFORE entry discovery/cleanup so Step 7
+	// atomically detects ANY partial deletion that begins during the pre-sweep entry-discovery phase
+	// (when recon_in_progress == '0') as well as any ABA clear/re-dirty cycle.
+	dirtyBefore, epochBefore, snapErr := b.readDeletionDirtyState(ctx)
+	if snapErr != nil {
+		return make(map[string]int), fmt.Errorf("reconcile read deletion dirty state %s: %w", b.keys.bytes, snapErr)
 	}
 
-	counts, err := b.reconcileEntriesOnly(ctx)
+	counts, err := b.reconcileEntriesOnlyWithHook(ctx, onEntry)
 	if err != nil {
 		return counts, err
 	}
 
 	// 7. Bounded O(64) generation-tagged byte reconciliation with concurrent write barrier.
-	bytesRepaired, bErr := b.reconcileBytesWithCleanedSeq(ctx, true, delSeqBefore, nil, nil)
+	bytesRepaired, bErr := b.reconcileBytesWithCleanedState(ctx, true, dirtyBefore, epochBefore, nil, nil)
 	if bErr != nil {
 		return counts, fmt.Errorf("reconcile bytes %s: %w", b.keys.bytes, bErr)
 	}
@@ -2694,6 +2722,10 @@ func (b *RedisBuffer) Reconcile(ctx context.Context) (map[string]int, error) {
 // {tag}:delayed, {tag}:meta, and {tag}:payloads and invokes reconcileEntryScript on every
 // candidate message so orphan deletion tombstones and partial transitions are resolved.
 func (b *RedisBuffer) reconcileEntriesOnly(ctx context.Context) (map[string]int, error) {
+	return b.reconcileEntriesOnlyWithHook(ctx, nil)
+}
+
+func (b *RedisBuffer) reconcileEntriesOnlyWithHook(ctx context.Context, onEntry func(msgID, action string)) (map[string]int, error) {
 	counts := make(map[string]int)
 	minOrphanAgeMs := (2 * b.claimMinIdle).Milliseconds()
 	nowMs := time.Now().UTC().UnixMilli()
@@ -2847,6 +2879,9 @@ func (b *RedisBuffer) reconcileEntriesOnly(ctx context.Context) (map[string]int,
 				metrics.RedisReconciledTotal.WithLabelValues(action).Inc()
 				log.Printf("[WARN] Redis reconciler repaired msg_id=%s action=%s", msgID, action)
 			}
+			if onEntry != nil {
+				onEntry(msgID, action)
+			}
 		}
 	}
 
@@ -2902,13 +2937,14 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 	scanFn func(ctx context.Context, cursor uint64, count int64) ([]string, uint64, error),
 	onChunk func(batchLen int, dur time.Duration),
 ) (bool, error) {
-	return b.reconcileBytesWithCleanedSeq(ctx, waitForConvergence, -1, scanFn, onChunk)
+	return b.reconcileBytesWithCleanedState(ctx, waitForConvergence, -1, -1, scanFn, onChunk)
 }
 
-func (b *RedisBuffer) reconcileBytesWithCleanedSeq(
+func (b *RedisBuffer) reconcileBytesWithCleanedState(
 	ctx context.Context,
 	waitForConvergence bool,
-	initialCleanedDelSeq int64,
+	initialCleanedDirty int64,
+	initialCleanedEpoch int64,
 	scanFn func(ctx context.Context, cursor uint64, count int64) ([]string, uint64, error),
 	onChunk func(batchLen int, dur time.Duration),
 ) (bool, error) {
@@ -2930,7 +2966,8 @@ func (b *RedisBuffer) reconcileBytesWithCleanedSeq(
 		leaseTTLMs = 100
 	}
 
-	cleanedDelSeq := initialCleanedDelSeq
+	cleanedDirty := initialCleanedDirty
+	cleanedEpoch := initialCleanedEpoch
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -2939,30 +2976,44 @@ func (b *RedisBuffer) reconcileBytesWithCleanedSeq(
 
 		startRes, err := reconcileBytesScript.Run(ctx, b.client,
 			[]string{b.keys.meta, b.keys.bytes},
-			"start", b.consumerName, leaseTTLMs, cleanedDelSeq,
+			"start", b.consumerName, leaseTTLMs, cleanedDirty, cleanedEpoch,
 		).Int64Slice()
 		if err != nil {
 			return false, err
 		}
-		if len(startRes) < 3 {
+		if len(startRes) < 4 {
 			return false, fmt.Errorf("unexpected reconcileBytesScript start reply: %v", startRes)
 		}
 
 		status := startRes[0]
 		gen := startRes[1]
-		aux := startRes[2]
+		aux1 := startRes[2]
+		aux2 := startRes[3]
 
 		if status == -2 {
-			// Unresolved deletion failure (recon_del_dirty > 0) at monotonic delSeq=aux:
-			// a direct byte sweep MUST NOT clear recon_del_dirty or commit before full entry
-			// discovery/cleanup resolves every outstanding deletion tombstone.
+			// Unresolved deletion failure (recon_del_dirty == aux1 > 0, recon_del_clear_epoch == aux2):
+			// a byte sweep MUST NOT clear recon_del_dirty or commit before a full entry-discovery &
+			// tombstone-cleanup pass resolves every tombstone present at (aux1, aux2).
 			if !waitForConvergence {
 				return false, nil
+			}
+			// Re-snapshot immediately before starting reconcileEntriesOnly so our CAS covers the exact
+			// state observed at the start of the cleanup pass.
+			dirtySnap, epochSnap, sErr := b.readDeletionDirtyState(ctx)
+			if sErr != nil {
+				return false, fmt.Errorf("snapshot deletion dirty state before escalated cleanup: %w", sErr)
+			}
+			if dirtySnap == 0 {
+				// Another peer already cleaned and cleared it cleanly while we entered escalation.
+				cleanedDirty, cleanedEpoch = -1, -1
+				continue
 			}
 			if _, eErr := b.reconcileEntriesOnly(ctx); eErr != nil {
 				return false, fmt.Errorf("escalated tombstone cleanup before byte sweep: %w", eErr)
 			}
-			cleanedDelSeq = aux
+			cleanedDirty, cleanedEpoch = dirtySnap, epochSnap
+			_ = aux1
+			_ = aux2
 			continue
 		}
 
@@ -2971,7 +3022,7 @@ func (b *RedisBuffer) reconcileBytesWithCleanedSeq(
 			if !waitForConvergence {
 				return false, nil
 			}
-			converged, waitErr := b.waitForPeerReconcile(ctx, gen, time.Duration(aux)*time.Millisecond, leaseTTL)
+			converged, waitErr := b.waitForPeerReconcile(ctx, gen, time.Duration(aux1)*time.Millisecond, leaseTTL)
 			if waitErr != nil {
 				return false, waitErr
 			}
@@ -2983,8 +3034,8 @@ func (b *RedisBuffer) reconcileBytesWithCleanedSeq(
 		}
 
 		// Successfully acquired clean generation `gen` (recon_del_dirty is now 0).
-		// Reset cleanedDelSeq so any brand-new deletion failure during this sweep requires fresh cleanup.
-		cleanedDelSeq = -1
+		// Reset cleaned CAS state so any brand-new deletion failure during this sweep requires fresh cleanup.
+		cleanedDirty, cleanedEpoch = -1, -1
 
 		abortOwn := func() {
 			abortCtx, cancel := context.WithTimeout(context.Background(), time.Second)
