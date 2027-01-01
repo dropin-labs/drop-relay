@@ -32,6 +32,7 @@ const (
 	defaultRedisPromoteBatch   = 16
 	defaultRedisParkedRetryInt = 2 * time.Second
 	defaultRedisReconcileInt   = 5 * time.Minute
+	defaultRedisReconLeaseTTL  = 15 * time.Second
 	defaultRedisConsumerGCInt  = 5 * time.Minute
 	redisReclaimedQueueSize    = 32
 )
@@ -173,6 +174,7 @@ type RedisBuffer struct {
 	promoteBatchSize     int
 	parkedReattemptIntvl time.Duration
 	reconcileInterval    time.Duration
+	reconLeaseTTL        time.Duration
 
 	leasesMu      sync.Mutex
 	leases        map[string]*localLease // streamID -> lease
@@ -260,6 +262,11 @@ local function meta_bucket(m, fallback)
 	return fallback
 end
 
+local function redis_now_ms()
+	local t = redis.call('TIME')
+	return (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+end
+
 local function recon_active_gen(bytes_key)
 	if redis.call('HGET', bytes_key, 'recon_in_progress') == '1' then
 		return tonumber(redis.call('HGET', bytes_key, 'recon_gen') or '0') or 0
@@ -270,14 +277,16 @@ end
 -- Invalidate any active byte-reconciliation generation when repairing a partial state,
 -- because an interrupted script may have already mutated acc_<bucket> (e.g. via barrier_add
 -- or barrier_move) before failing to persist metadata. Advancing recon_gen and clearing
--- recon_in_progress atomically prevents any in-progress peer sweep from committing a tainted
--- (double-counted or understated) accumulator; callers immediately invoke reconcileBytes(ctx, true).
+-- recon_in_progress/recon_owner atomically fences out any in-progress peer sweep so a tainted
+-- (double-counted or understated) accumulator can NEVER commit; callers immediately invoke
+-- reconcileBytes(ctx, true) to converge on a fresh clean generation.
 local function invalidate_active_recon(bytes_key)
 	local gen = recon_active_gen(bytes_key)
 	if gen > 0 then
 		redis.call('HSET', bytes_key,
 			'recon_gen', tostring(gen + 1),
-			'recon_in_progress', '0')
+			'recon_in_progress', '0',
+			'recon_owner', '')
 	end
 end
 
@@ -1140,20 +1149,26 @@ end
 return 'ok'
 `)
 
-// 12. reconcileBytesScript — Design Amendment: bounded O(chunkSize) generation-tagged byte reconciliation
-// with concurrent write-barrier consistency (NO O(N) full-hash Lua stall, NO growing Lua seen table).
+// 12. reconcileBytesScript — Design Amendment: bounded O(64) generation-tagged byte reconciliation
+// with cross-instance lease ownership fencing and concurrent write-barrier consistency
+// (NO O(N) full-hash Lua stall, NO growing Lua seen table, NO healthy-sweep supersession livelock).
 //
-// Invariant maintained across start -> chunk(<=64) -> finish:
-//   acc_<bucket> always equals the exact sum of payload_bytes for all live entries in <bucket> with rg == gen.
-// Every mutating script updates acc_<bucket> atomically under recon_in_progress==1, so live Enqueue/Ack/Nack/
-// Promote/Replay/Purge interleave freely between ~1ms chunks while finish commits exact ground-truth totals
-// idempotently.
+// Invariants maintained across start -> chunk(<=64) -> finish (or abort):
+//   1. acc_<bucket> always equals the exact sum of payload_bytes for all live entries in <bucket>
+//      with rg == gen; every mutating script updates acc_<bucket> atomically while recon_in_progress=='1'.
+//   2. Only ONE coordinator owns a healthy active sweep (recon_owner + recon_gen + Redis server TIME
+//      heartbeat refreshed on every <=64-ID chunk). Another healthy instance invoking Reconcile() or
+//      reconcileBytes() NEVER supersedes an active healthy sweep; instead it waits for recon_completed_gen
+//      >= activeGen, or takes over cleanly only after lease expiry (crashed owner) or explicit invalidation.
+//   3. Genuine partial-state repair in reconcileEntryScript atomically invalidates a tainted active sweep
+//      via invalidate_active_recon(), fencing out subsequent chunk/finish (-1) from the tainted owner.
 //
 // KEYS: [meta, bytes]
 // ARGV:
-//   mode='start':  ['start', nowMs, force('1'|'0')] -> gen (>0) or -1 (active peer sweep)
-//   mode='chunk':  ['chunk', gen, id1, id2, ...]    -> sweptCount (>=0) or -1 (superseded)
-//   mode='finish': ['finish', gen]                  -> 1 (repaired), 0 (already exact), or -1 (superseded)
+//   mode='start':  ['start', owner, leaseTTLMs]         -> {1, gen, 0} (acquired) or {0, activeGen, remMs} (healthy peer active)
+//   mode='chunk':  ['chunk', gen, owner, id1..id64]     -> sweptCount (>=0) or -1 (fenced/invalidated); hard-rejects >64 IDs
+//   mode='finish': ['finish', gen, owner]               -> 1 (repaired), 0 (already exact), or -1 (fenced/invalidated)
+//   mode='abort':  ['abort', gen, owner]                -> 1 (aborted) or 0 (not active owner)
 var reconcileBytesScript = redis.NewScript(luaHelpers + `
 local err = check_type(KEYS[1], 'hash') or check_type(KEYS[2], 'hash')
 if err then return err end
@@ -1161,39 +1176,53 @@ if err then return err end
 local mode = ARGV[1]
 
 if mode == 'start' then
-	local nowMs = tonumber(ARGV[2]) or 0
-	local force = (ARGV[3] == '1')
-	if not force and redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
-		local started = tonumber(redis.call('HGET', KEYS[2], 'recon_started_ms') or '0') or 0
-		if nowMs - started < 60000 then
-			return -1
+	local owner = ARGV[2] or ''
+	local leaseTTLMs = tonumber(ARGV[3]) or 15000
+	if leaseTTLMs < 100 then
+		leaseTTLMs = 100
+	end
+	local nowMs = redis_now_ms()
+	if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
+		local curGen = tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0
+		local hb = tonumber(redis.call('HGET', KEYS[2], 'recon_heartbeat_ms') or '0') or 0
+		local ageMs = nowMs - hb
+		if curGen > 0 and ageMs < leaseTTLMs then
+			local remMs = leaseTTLMs - ageMs
+			if remMs < 1 then remMs = 1 end
+			return {0, curGen, remMs}
 		end
 	end
 	local gen = (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) + 1
 	redis.call('HSET', KEYS[2],
 		'recon_gen', tostring(gen),
 		'recon_in_progress', '1',
+		'recon_owner', owner,
 		'recon_started_ms', tostring(nowMs),
+		'recon_heartbeat_ms', tostring(nowMs),
 		'acc_stream', '0',
 		'acc_scheduled', '0',
 		'acc_dlq', '0')
-	return gen
+	return {1, gen, 0}
 end
 
 if mode == 'chunk' then
 	local maxChunkIDs = 64
-	if (#ARGV - 2) > maxChunkIDs then
+	if (#ARGV - 3) > maxChunkIDs then
 		return redis.error_reply('ERR reconcileBytesScript chunk exceeds hard 64-ID limit')
 	end
 	local gen = tonumber(ARGV[2]) or 0
-	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1' or (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) ~= gen then
+	local owner = ARGV[3] or ''
+	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1'
+		or (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) ~= gen
+		or (redis.call('HGET', KEYS[2], 'recon_owner') or '') ~= owner then
 		return -1
 	end
+	redis.call('HSET', KEYS[2], 'recon_heartbeat_ms', tostring(redis_now_ms()))
 	local dStream = 0
 	local dSched = 0
 	local dDLQ = 0
 	local swept = 0
-	for i = 3, #ARGV do
+	for i = 4, #ARGV do
 		local id = ARGV[i]
 		local raw = redis.call('HGET', KEYS[1], id)
 		if raw then
@@ -1230,7 +1259,10 @@ end
 
 if mode == 'finish' then
 	local gen = tonumber(ARGV[2]) or 0
-	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1' or (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) ~= gen then
+	local owner = ARGV[3] or ''
+	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1'
+		or (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) ~= gen
+		or (redis.call('HGET', KEYS[2], 'recon_owner') or '') ~= owner then
 		return -1
 	end
 	local accStream = tonumber(redis.call('HGET', KEYS[2], 'acc_stream') or '0') or 0
@@ -1240,17 +1272,34 @@ if mode == 'finish' then
 	if accSched < 0 then accSched = 0 end
 	if accDLQ < 0 then accDLQ = 0 end
 
-	redis.call('HSET', KEYS[2], 'recon_in_progress', '0')
-
 	local curStream = get_bytes(KEYS[2], 'stream')
 	local curSched = get_bytes(KEYS[2], 'scheduled')
 	local curDLQ = get_bytes(KEYS[2], 'dlq')
 
+	local repaired = 0
 	if curStream ~= accStream or curSched ~= accSched or curDLQ ~= accDLQ then
 		redis.call('HSET', KEYS[2],
 			'stream', tostring(accStream),
 			'scheduled', tostring(accSched),
 			'dlq', tostring(accDLQ))
+		repaired = 1
+	end
+	redis.call('HSET', KEYS[2],
+		'recon_in_progress', '0',
+		'recon_owner', '',
+		'recon_completed_gen', tostring(gen))
+	return repaired
+end
+
+if mode == 'abort' then
+	local gen = tonumber(ARGV[2]) or 0
+	local owner = ARGV[3] or ''
+	if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1'
+		and (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) == gen
+		and (redis.call('HGET', KEYS[2], 'recon_owner') or '') == owner then
+		redis.call('HSET', KEYS[2],
+			'recon_in_progress', '0',
+			'recon_owner', '')
 		return 1
 	end
 	return 0
@@ -2750,19 +2799,23 @@ func splitHScanIDBatches(pairs []string, maxBatchSize int) [][]string {
 	return batches
 }
 
-// reconcileBytes performs a bounded O(chunkSize) generation-tagged sweep across {tag}:meta
-// coordinated with the write barrier in all mutating Lua scripts so concurrent Enqueue/Dequeue/
-// Ack/Nack operations never stall for O(N) Lua execution while yielding exact ground-truth totals.
-func (b *RedisBuffer) reconcileBytes(ctx context.Context, force bool) (bool, error) {
-	return b.reconcileBytesWithHooks(ctx, force, nil, nil)
+// reconcileBytes performs a bounded O(64) generation-tagged sweep across {tag}:meta
+// coordinated across multiple independent RedisBuffer instances via shared lease ownership
+// fencing and the write barrier in all mutating Lua scripts.
+//
+// When waitForConvergence is true, if another healthy peer instance is actively running a
+// valid sweep, this call does NOT supersede it; it waits cleanly until the healthy sweep
+// commits exact ground-truth bytes (or takes over if the sweep is invalidated/aborted/expired).
+func (b *RedisBuffer) reconcileBytes(ctx context.Context, waitForConvergence bool) (bool, error) {
+	return b.reconcileBytesWithHooks(ctx, waitForConvergence, nil, nil)
 }
 
 // reconcileBytesWithHooks runs the chunked generation-tagged byte sweep with optional scan and
 // per-chunk observation hooks used by adversarial tests and benchmarks while exercising the exact
-// production batch-splitting and Lua execution code path.
+// production batch-splitting, ownership fencing, and Lua execution code path.
 func (b *RedisBuffer) reconcileBytesWithHooks(
 	ctx context.Context,
-	force bool,
+	waitForConvergence bool,
 	scanFn func(ctx context.Context, cursor uint64, count int64) ([]string, uint64, error),
 	onChunk func(batchLen int, dur time.Duration),
 ) (bool, error) {
@@ -2775,42 +2828,79 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 		}
 	}
 
-	forceArg := "0"
-	maxAttempts := 1
-	if force {
-		forceArg = "1"
-		maxAttempts = 3
+	leaseTTL := b.reconLeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultRedisReconLeaseTTL
+	}
+	leaseTTLMs := leaseTTL.Milliseconds()
+	if leaseTTLMs < 100 {
+		leaseTTLMs = 100
 	}
 
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		gen, err := reconcileBytesScript.Run(ctx, b.client,
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+
+		startRes, err := reconcileBytesScript.Run(ctx, b.client,
 			[]string{b.keys.meta, b.keys.bytes},
-			"start", time.Now().UTC().UnixMilli(), forceArg,
-		).Int64()
+			"start", b.consumerName, leaseTTLMs,
+		).Int64Slice()
 		if err != nil {
 			return false, err
 		}
-		if gen < 0 {
-			// Another peer instance is actively running a fresh byte sweep.
-			return false, nil
+		if len(startRes) < 3 {
+			return false, fmt.Errorf("unexpected reconcileBytesScript start reply: %v", startRes)
 		}
 
-		superseded := false
+		acquired := startRes[0] == 1
+		gen := startRes[1]
+		remMs := startRes[2]
+
+		if !acquired {
+			// A healthy peer instance owns active generation `gen`. NEVER supersede it!
+			if !waitForConvergence {
+				return false, nil
+			}
+			converged, waitErr := b.waitForPeerReconcile(ctx, gen, time.Duration(remMs)*time.Millisecond, leaseTTL)
+			if waitErr != nil {
+				return false, waitErr
+			}
+			if converged {
+				return false, nil
+			}
+			// Peer sweep was genuinely invalidated, aborted, or its lease expired -> loop and acquire cleanly.
+			continue
+		}
+
+		abortOwn := func() {
+			abortCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, _ = reconcileBytesScript.Run(abortCtx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"abort", gen, b.consumerName,
+			).Int64()
+		}
+
+		invalidated := false
 		var cursor uint64
 		for {
 			if err := ctx.Err(); err != nil {
+				abortOwn()
 				return false, err
 			}
 			pairs, nextCursor, err := scanFn(ctx, cursor, redisReconcileBytesChunkSize)
 			if err != nil {
+				abortOwn()
 				return false, err
 			}
 			for _, batch := range splitHScanIDBatches(pairs, redisReconcileBytesChunkSize) {
 				if err := ctx.Err(); err != nil {
+					abortOwn()
 					return false, err
 				}
-				args := make([]any, 0, 2+len(batch))
-				args = append(args, "chunk", gen)
+				args := make([]any, 0, 3+len(batch))
+				args = append(args, "chunk", gen, b.consumerName)
 				for _, id := range batch {
 					args = append(args, id)
 				}
@@ -2823,14 +2913,16 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 					onChunk(len(batch), time.Since(c0))
 				}
 				if cErr != nil {
+					abortOwn()
 					return false, cErr
 				}
 				if swept < 0 {
-					superseded = true
+					// Fenced out because a genuine partial-state repair invalidated this generation (or lease expired).
+					invalidated = true
 					break
 				}
 			}
-			if superseded {
+			if invalidated {
 				break
 			}
 			cursor = nextCursor
@@ -2838,8 +2930,8 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 				break
 			}
 		}
-		if superseded {
-			if !force {
+		if invalidated {
+			if !waitForConvergence {
 				return false, nil
 			}
 			continue
@@ -2847,21 +2939,100 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 
 		repaired, err := reconcileBytesScript.Run(ctx, b.client,
 			[]string{b.keys.meta, b.keys.bytes},
-			"finish", gen,
+			"finish", gen, b.consumerName,
 		).Int64()
 		if err != nil {
+			abortOwn()
 			return false, err
 		}
 		if repaired < 0 {
-			if !force {
+			if !waitForConvergence {
 				return false, nil
 			}
 			continue
 		}
 		return repaired == 1, nil
 	}
+}
 
-	return false, fmt.Errorf("byte reconciliation superseded after %d forced attempts", maxAttempts)
+// waitForPeerReconcile waits cooperatively for an active healthy peer sweep (>= targetGen)
+// to commit exact ground-truth bytes. Returns (true, nil) when a clean sweep >= targetGen
+// finishes; returns (false, nil) if the active sweep was invalidated, aborted, or its owner
+// stopped refreshing recon_heartbeat_ms past leaseTTL so the caller can re-enter start cleanly.
+func (b *RedisBuffer) waitForPeerReconcile(ctx context.Context, targetGen int64, initialRem, leaseTTL time.Duration) (bool, error) {
+	pollInterval := 20 * time.Millisecond
+	if quarter := leaseTTL / 4; quarter > 0 && quarter < pollInterval {
+		pollInterval = quarter
+	}
+	if pollInterval < 5*time.Millisecond {
+		pollInterval = 5 * time.Millisecond
+	}
+
+	staleDeadline := time.Now().Add(initialRem + 10*time.Millisecond)
+	var lastSeenHB string
+	haveHB := false
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		vals, err := b.client.HMGet(ctx, b.keys.bytes,
+			"recon_in_progress", "recon_gen", "recon_completed_gen", "recon_heartbeat_ms",
+		).Result()
+		if err != nil {
+			return false, err
+		}
+
+		strAt := func(i int) string {
+			if i >= len(vals) || vals[i] == nil {
+				return ""
+			}
+			if s, ok := vals[i].(string); ok {
+				return s
+			}
+			return fmt.Sprint(vals[i])
+		}
+		intAt := func(i int) int64 {
+			v, _ := strconv.ParseInt(strAt(i), 10, 64)
+			return v
+		}
+
+		inProg := strAt(0)
+		curGen := intAt(1)
+		completedGen := intAt(2)
+		hb := strAt(3)
+
+		if completedGen >= targetGen {
+			return true, nil
+		}
+		if inProg != "1" {
+			// Sweep aborted or invalidated by reconcileEntryScript without completing.
+			return false, nil
+		}
+		if curGen > targetGen {
+			targetGen = curGen
+			staleDeadline = time.Now().Add(leaseTTL + 10*time.Millisecond)
+			lastSeenHB = hb
+			haveHB = true
+		} else if !haveHB {
+			lastSeenHB = hb
+			haveHB = true
+		} else if hb != lastSeenHB {
+			lastSeenHB = hb
+			staleDeadline = time.Now().Add(leaseTTL + 10*time.Millisecond)
+		}
+
+		if time.Now().After(staleDeadline) {
+			// Owner heartbeat has stalled past leaseTTL; return so caller re-probes start authoritatively.
+			return false, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // ── Background Maintenance Loop ───────────────────────────────────────────────

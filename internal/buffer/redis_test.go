@@ -2143,17 +2143,19 @@ func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T
 				t.Fatalf("Dequeue seed: msg=%+v err=%v", gotSeed, err)
 			}
 
-			// 1. Start an active byte reconciliation sweep (generation g) and sweep seed_active.
-			activeGen, err := reconcileBytesScript.Run(ctx, b.client,
+			// 1. Start an active byte reconciliation sweep (generation g) owned by a simulated peer and sweep seed_active.
+			peerOwner := "simulated_peer_sweep_owner"
+			startRes, err := reconcileBytesScript.Run(ctx, b.client,
 				[]string{b.keys.meta, b.keys.bytes},
-				"start", time.Now().UTC().UnixMilli(), "1",
-			).Int64()
-			if err != nil || activeGen <= 0 {
-				t.Fatalf("start active sweep: gen=%d err=%v", activeGen, err)
+				"start", peerOwner, int64(15000),
+			).Int64Slice()
+			if err != nil || len(startRes) < 2 || startRes[0] != 1 || startRes[1] <= 0 {
+				t.Fatalf("start active sweep: res=%v err=%v", startRes, err)
 			}
+			activeGen := startRes[1]
 			if swept, err := reconcileBytesScript.Run(ctx, b.client,
 				[]string{b.keys.meta, b.keys.bytes},
-				"chunk", activeGen, seedMsg.ID,
+				"chunk", activeGen, peerOwner, seedMsg.ID,
 			).Int64(); err != nil || swept != 1 {
 				t.Fatalf("sweep seed_active in activeGen=%d: swept=%d err=%v", activeGen, swept, err)
 			}
@@ -2202,15 +2204,15 @@ func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T
 			// 4. Prove the old tainted sweep (activeGen) CANNOT advance or commit its tainted accumulator!
 			if oldChunk, err := reconcileBytesScript.Run(ctx, b.client,
 				[]string{b.keys.meta, b.keys.bytes},
-				"chunk", activeGen, partialMsg.ID,
+				"chunk", activeGen, peerOwner, partialMsg.ID,
 			).Int64(); err != nil || oldChunk != -1 {
-				t.Fatalf("expected old tainted sweep chunk(gen=%d) to return -1 (superseded), got %d err=%v", activeGen, oldChunk, err)
+				t.Fatalf("expected old tainted sweep chunk(gen=%d) to return -1 (fenced/invalidated), got %d err=%v", activeGen, oldChunk, err)
 			}
 			if oldFinish, err := reconcileBytesScript.Run(ctx, b.client,
 				[]string{b.keys.meta, b.keys.bytes},
-				"finish", activeGen,
+				"finish", activeGen, peerOwner,
 			).Int64(); err != nil || oldFinish != -1 {
-				t.Fatalf("expected old tainted sweep finish(gen=%d) to return -1 (superseded), got %d err=%v", activeGen, oldFinish, err)
+				t.Fatalf("expected old tainted sweep finish(gen=%d) to return -1 (fenced/invalidated), got %d err=%v", activeGen, oldFinish, err)
 			}
 			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != wantStreamBytes {
 				t.Fatalf("stream bytes altered by superseded sweep: got=%d want=%d", gotB, wantStreamBytes)
@@ -2246,13 +2248,15 @@ func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T
 			})
 
 			// Start active sweep on shared namespace.
-			activeGen, err := reconcileBytesScript.Run(ctx, b1.client,
+			peerOwner := "simulated_autoclaim_sweep_owner"
+			startRes, err := reconcileBytesScript.Run(ctx, b1.client,
 				[]string{b1.keys.meta, b1.keys.bytes},
-				"start", time.Now().UTC().UnixMilli(), "1",
-			).Int64()
-			if err != nil || activeGen <= 0 {
-				t.Fatalf("start sweep: gen=%d err=%v", activeGen, err)
+				"start", peerOwner, int64(15000),
+			).Int64Slice()
+			if err != nil || len(startRes) < 2 || startRes[0] != 1 || startRes[1] <= 0 {
+				t.Fatalf("start sweep: res=%v err=%v", startRes, err)
 			}
+			activeGen := startRes[1]
 
 			// Simulate partial ready enqueue after barrier_add (no meta), already read by a crashed peer into PEL.
 			pMsg := sampleTestMsg("msg_autoclaim_partial", 480)
@@ -2296,7 +2300,7 @@ func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T
 			}
 			if oldFinish, err := reconcileBytesScript.Run(ctx, b2.client,
 				[]string{b2.keys.meta, b2.keys.bytes},
-				"finish", activeGen,
+				"finish", activeGen, peerOwner,
 			).Int64(); err != nil || oldFinish != -1 {
 				t.Fatalf("expected tainted activeGen=%d to be invalidated (-1), got %d err=%v", activeGen, oldFinish, err)
 			}
@@ -3739,15 +3743,17 @@ func TestRedisBuffer_ReconcileBytesHard64IDChunkBound_RT05h(t *testing.T) {
 
 	// Subtest 3: Direct Lua invocation with 65 IDs MUST be hard-rejected inside Redis!
 	t.Run("lua_script_hard_rejects_65_ids", func(t *testing.T) {
-		gen, err := reconcileBytesScript.Run(ctx, b.client,
+		owner := "direct_lua_65id_test"
+		startRes, err := reconcileBytesScript.Run(ctx, b.client,
 			[]string{b.keys.meta, b.keys.bytes},
-			"start", time.Now().UTC().UnixMilli(), "1",
-		).Int64()
-		if err != nil || gen <= 0 {
-			t.Fatalf("start sweep: gen=%d err=%v", gen, err)
+			"start", owner, int64(15000),
+		).Int64Slice()
+		if err != nil || len(startRes) < 2 || startRes[0] != 1 || startRes[1] <= 0 {
+			t.Fatalf("start sweep: res=%v err=%v", startRes, err)
 		}
-		args := make([]any, 0, 2+65)
-		args = append(args, "chunk", gen)
+		gen := startRes[1]
+		args := make([]any, 0, 3+65)
+		args = append(args, "chunk", gen, owner)
 		for i := 0; i < 65; i++ {
 			args = append(args, fmt.Sprintf("cap_stream_%03d", i))
 		}
@@ -3758,8 +3764,445 @@ func TestRedisBuffer_ReconcileBytesHard64IDChunkBound_RT05h(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "exceeds hard 64-ID limit") {
 			t.Fatalf("expected Lua script to hard-reject 65 IDs, got err=%v", err)
 		}
-		// Cleanly close out the generation so subsequent operations see recon_in_progress=0.
-		_, _ = b.reconcileBytes(ctx, true)
+		// Cleanly abort our own sweep so subsequent operations see recon_in_progress=0 immediately.
+		aborted, aErr := reconcileBytesScript.Run(ctx, b.client,
+			[]string{b.keys.meta, b.keys.bytes},
+			"abort", gen, owner,
+		).Int64()
+		if aErr != nil || aborted != 1 {
+			t.Fatalf("expected abort=1, got %d err=%v", aborted, aErr)
+		}
+	})
+}
+
+// TestRedisBuffer_MultiInstanceConcurrentReconcile_RT05i verifies Gate 1 Rev 5 cross-instance
+// coordination across multiple independent RedisBuffer instances sharing one Redis namespace:
+//  1. Overlapping healthy sweeps NEVER supersede one another (zero livelock / zero wasted scans).
+//  2. Four independent instances performing simultaneous fail-closed startups and overlapping
+//     periodic reconciliations under live traffic all succeed with zero errors and exact bytes.
+//  3. Genuine partial-state recovery still atomically invalidates a tainted active generation,
+//     while the interrupted healthy owner cooperatively converges without errors or supersession.
+//  4. A crashed owner's expired lease is taken over cleanly after reconLeaseTTL, and any delayed
+//     zombie chunk/finish from the dead owner is fenced out (-1).
+func TestRedisBuffer_MultiInstanceConcurrentReconcile_RT05i(t *testing.T) {
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	// 1. Overlapping healthy sweeps on two independent RedisBuffer instances NEVER supersede each other!
+	t.Run("overlapping_healthy_sweeps_never_supersede", func(t *testing.T) {
+		ns := uniqueTestNamespace(t, "rt05i_healthy")
+		b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ReadyCapacity:     1000,
+			ScheduledCapacity: 1000,
+			DLQMaxEntries:     1000,
+			ClaimMinIdle:      5 * time.Second,
+			PromoteInterval:   10 * time.Minute,
+		})
+		b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ReadyCapacity:     1000,
+			ScheduledCapacity: 1000,
+			DLQMaxEntries:     1000,
+			ClaimMinIdle:      5 * time.Second,
+			PromoteInterval:   10 * time.Minute,
+		})
+
+		// Seed 200 stream + 50 scheduled entries so sweep runs multiple <=64-ID chunks.
+		for i := 0; i < 200; i++ {
+			if err := b1.Enqueue(ctx, sampleTestMsg(fmt.Sprintf("mi_s_%03d", i), 180)); err != nil {
+				t.Fatalf("Enqueue stream %d: %v", i, err)
+			}
+		}
+		for i := 0; i < 50; i++ {
+			sm := sampleTestMsg(fmt.Sprintf("mi_d_%03d", i), 200)
+			sm.SendAt = time.Now().UTC().Add(time.Hour)
+			if err := b1.Enqueue(ctx, sm); err != nil {
+				t.Fatalf("Enqueue sched %d: %v", i, err)
+			}
+		}
+		// Corrupt byte counters so repair must happen.
+		_ = b1.client.HSet(ctx, b1.keys.bytes, "stream", "9999999", "scheduled", "0", "dlq", "777").Err()
+
+		genBefore, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_gen").Int64()
+
+		b1MidSweep := make(chan struct{})
+		releaseB1 := make(chan struct{})
+		var b1Chunks, b2Chunks atomic.Int64
+		var b1Once sync.Once
+
+		b1Done := make(chan error, 1)
+		go func() {
+			repaired, err := b1.reconcileBytesWithHooks(ctx, true, nil, func(_ int, _ time.Duration) {
+				b1Chunks.Add(1)
+				b1Once.Do(func() {
+					close(b1MidSweep)
+					<-releaseB1
+				})
+			})
+			if err == nil && !repaired {
+				err = errors.New("expected owner b1 to observe repaired=true")
+			}
+			b1Done <- err
+		}()
+
+		// Wait until b1 has actively started and processed its first chunk.
+		<-b1MidSweep
+
+		// Confirm b1 owns active healthy generation genBefore+1 right now!
+		ownerMid, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_owner").Result()
+		genMid, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_gen").Int64()
+		if ownerMid != b1.consumerName || genMid != genBefore+1 {
+			t.Fatalf("expected b1 (%s) to own gen=%d mid-sweep, got owner=%q gen=%d", b1.consumerName, genBefore+1, ownerMid, genMid)
+		}
+
+		// Launch overlapping forced-wait reconciliations on independent instance b2 WHILE b1 is mid-sweep!
+		b2Done := make(chan error, 1)
+		go func() {
+			_, err := b2.reconcileBytesWithHooks(ctx, true, nil, func(_ int, _ time.Duration) {
+				b2Chunks.Add(1)
+			})
+			b2Done <- err
+		}()
+
+		// Give b2 time to hit start and enter cooperative wait; verify b1's healthy generation was NOT superseded!
+		time.Sleep(80 * time.Millisecond)
+		ownerStill, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_owner").Result()
+		genStill, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_gen").Int64()
+		if ownerStill != b1.consumerName || genStill != genMid {
+			close(releaseB1)
+			t.Fatalf("healthy sweep owned by b1 (gen=%d) was superseded by peer b2! now owner=%q gen=%d", genMid, ownerStill, genStill)
+		}
+
+		// Release b1 so it completes cleanly; both b1 and b2 MUST succeed with exact bytes and zero b2 chunks!
+		close(releaseB1)
+		if err := <-b1Done; err != nil {
+			t.Fatalf("b1 sweep failed: %v", err)
+		}
+		if err := <-b2Done; err != nil {
+			t.Fatalf("b2 cooperative wait failed: %v", err)
+		}
+
+		genAfter, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_gen").Int64()
+		completedAfter, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_completed_gen").Int64()
+		if genAfter != genMid || completedAfter != genMid {
+			t.Fatalf("expected single uninterrupted generation %d, got gen=%d completed=%d", genMid, genAfter, completedAfter)
+		}
+		if b1Chunks.Load() < 4 {
+			t.Fatalf("expected b1 to run >=4 chunks for 250 entries, got %d", b1Chunks.Load())
+		}
+		if b2Chunks.Load() != 0 {
+			t.Fatalf("expected b2 to wait cooperatively with 0 redundant chunks, got %d", b2Chunks.Load())
+		}
+
+		// Verify exact ground-truth byte totals across all buckets.
+		allMeta, err := b1.client.HGetAll(ctx, b1.keys.meta).Result()
+		if err != nil {
+			t.Fatalf("HGetAll meta: %v", err)
+		}
+		want := map[string]int64{"stream": 0, "scheduled": 0, "dlq": 0}
+		for _, raw := range allMeta {
+			var m redisMessageMeta
+			_ = json.Unmarshal([]byte(raw), &m)
+			want[m.Bucket] += m.PayloadBytes
+		}
+		for _, bucket := range []string{"stream", "scheduled", "dlq"} {
+			if got := getRedisBucketBytes(t, b2, bucket); got != want[bucket] {
+				t.Fatalf("bucket %s byte mismatch: got=%d want=%d", bucket, got, want[bucket])
+			}
+		}
+	})
+
+	// 2. Four independent RedisBuffer instances performing concurrent fail-closed startups and
+	//    repeated overlapping Reconcile() calls under live Enqueue/Dequeue+Ack traffic.
+	t.Run("four_instances_concurrent_startup_and_periodic_reconcile", func(t *testing.T) {
+		ns := uniqueTestNamespace(t, "rt05i_4inst")
+		seeder := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ReadyCapacity:     2000,
+			ScheduledCapacity: 2000,
+			DLQMaxEntries:     2000,
+			ClaimMinIdle:      5 * time.Second,
+			PromoteInterval:   10 * time.Minute,
+		})
+		for i := 0; i < 220; i++ {
+			if err := seeder.Enqueue(ctx, sampleTestMsg(fmt.Sprintf("s4_r_%03d", i), 192)); err != nil {
+				t.Fatalf("seed ready %d: %v", i, err)
+			}
+		}
+		for i := 0; i < 80; i++ {
+			sm := sampleTestMsg(fmt.Sprintf("s4_s_%03d", i), 224)
+			sm.SendAt = time.Now().UTC().Add(time.Hour)
+			if err := seeder.Enqueue(ctx, sm); err != nil {
+				t.Fatalf("seed sched %d: %v", i, err)
+			}
+		}
+		// Corrupt counters before concurrent startup of 4 new independent instances.
+		_ = seeder.client.HSet(ctx, seeder.keys.bytes, "stream", "123", "scheduled", "99999999", "dlq", "456").Err()
+
+		// Launch 4 independent instances simultaneously (all execute fail-closed startup Reconcile() at once!).
+		const numInst = 4
+		insts := make([]*RedisBuffer, numInst)
+		startErrs := make([]error, numInst)
+		var startWg sync.WaitGroup
+		startGate := make(chan struct{})
+		for i := 0; i < numInst; i++ {
+			startWg.Add(1)
+			go func(idx int) {
+				defer startWg.Done()
+				<-startGate
+				inst, err := NewRedisBufferWithOptions(u, ns, "relay_workers", RedisBufferOptions{
+					ReadyCapacity:     2000,
+					ScheduledCapacity: 2000,
+					DLQMaxEntries:     2000,
+					ClaimMinIdle:      5 * time.Second,
+					PromoteInterval:   10 * time.Minute,
+				})
+				insts[idx] = inst
+				startErrs[idx] = err
+			}(i)
+		}
+		close(startGate)
+		startWg.Wait()
+		for i := 0; i < numInst; i++ {
+			if startErrs[i] != nil {
+				t.Fatalf("concurrent startup instance %d failed (fail-closed): %v", i, startErrs[i])
+			}
+			inst := insts[i]
+			t.Cleanup(func() { _ = inst.Close() })
+		}
+
+		// Now run 3 rounds of simultaneous overlapping periodic Reconcile() across all 4 instances
+		// alongside live Enqueue / Dequeue+Ack traffic!
+		stopTraffic := make(chan struct{})
+		var trafficWg sync.WaitGroup
+		trafficWg.Add(1)
+		go func() {
+			defer trafficWg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopTraffic:
+					return
+				default:
+				}
+				_ = seeder.Enqueue(ctx, sampleTestMsg(fmt.Sprintf("live4_%d", i), 160))
+				dCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+				if m, err := insts[i%numInst].Dequeue(dCtx); err == nil {
+					_ = insts[i%numInst].Ack(ctx, m.ReceiptID())
+				}
+				cancel()
+			}
+		}()
+
+		for round := 0; round < 3; round++ {
+			_ = seeder.client.HSet(ctx, seeder.keys.bytes, "stream", "0", "scheduled", "0").Err()
+			genPre, _ := seeder.client.HGet(ctx, seeder.keys.bytes, "recon_gen").Int64()
+
+			roundErrs := make([]error, numInst)
+			var rWg sync.WaitGroup
+			rGate := make(chan struct{})
+			for i := 0; i < numInst; i++ {
+				rWg.Add(1)
+				go func(idx int) {
+					defer rWg.Done()
+					<-rGate
+					rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					_, roundErrs[idx] = insts[idx].Reconcile(rCtx)
+				}(i)
+			}
+			close(rGate)
+			rWg.Wait()
+
+			for i := 0; i < numInst; i++ {
+				if roundErrs[i] != nil {
+					t.Fatalf("round %d instance %d Reconcile failed: %v", round, i, roundErrs[i])
+				}
+			}
+			genPost, _ := seeder.client.HGet(ctx, seeder.keys.bytes, "recon_gen").Int64()
+			// Because healthy sweeps never supersede each other, each round should advance recon_gen
+			// by at most numInst (typically 1; bounded even if one finishes right before another enters).
+			if genPost-genPre > int64(numInst) {
+				t.Fatalf("round %d showed excessive generation churn: pre=%d post=%d", round, genPre, genPost)
+			}
+		}
+
+		close(stopTraffic)
+		trafficWg.Wait()
+
+		// Final verification: zero drift vs independent ground-truth HGetAll sum!
+		if drifted, err := seeder.reconcileBytes(ctx, true); err != nil || drifted {
+			t.Fatalf("expected zero byte drift after multi-instance concurrent traffic: drifted=%v err=%v", drifted, err)
+		}
+		allMeta, err := seeder.client.HGetAll(ctx, seeder.keys.meta).Result()
+		if err != nil {
+			t.Fatalf("HGetAll meta: %v", err)
+		}
+		want := map[string]int64{"stream": 0, "scheduled": 0, "dlq": 0}
+		for _, raw := range allMeta {
+			var m redisMessageMeta
+			_ = json.Unmarshal([]byte(raw), &m)
+			want[m.Bucket] += m.PayloadBytes
+		}
+		for _, bucket := range []string{"stream", "scheduled", "dlq"} {
+			if got := getRedisBucketBytes(t, seeder, bucket); got != want[bucket] {
+				t.Fatalf("final bucket %s byte mismatch: got=%d want=%d", bucket, got, want[bucket])
+			}
+		}
+	})
+
+	// 3. Genuine partial-state recovery STILL atomically invalidates a tainted active generation,
+	//    while the interrupted healthy owner cooperatively converges without failing or superseding!
+	t.Run("tainted_generation_invalidated_while_peer_converges", func(t *testing.T) {
+		ns := uniqueTestNamespace(t, "rt05i_taint")
+		b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ReadyCapacity:     1000,
+			ScheduledCapacity: 1000,
+			ClaimMinIdle:      5 * time.Second,
+			PromoteInterval:   10 * time.Minute,
+		})
+		b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ReadyCapacity:     1000,
+			ScheduledCapacity: 1000,
+			ClaimMinIdle:      5 * time.Second,
+			PromoteInterval:   10 * time.Minute,
+		})
+
+		// Seed 130 scheduled messages (multiple chunks) so b1 has work to pause mid-sweep.
+		var wantSched int64
+		for i := 0; i < 130; i++ {
+			id := fmt.Sprintf("taint_sched_%03d", i)
+			sm := sampleTestMsg(id, 160)
+			sm.SendAt = time.Now().UTC().Add(time.Hour)
+			if err := b1.Enqueue(ctx, sm); err != nil {
+				t.Fatalf("seed sched %d: %v", i, err)
+			}
+			rawM, _ := b1.client.HGet(ctx, b1.keys.meta, id).Result()
+			var m redisMessageMeta
+			_ = json.Unmarshal([]byte(rawM), &m)
+			wantSched += m.PayloadBytes
+		}
+
+		b1Paused := make(chan struct{})
+		releaseB1 := make(chan struct{})
+		var b1PauseOnce sync.Once
+		b1Done := make(chan error, 1)
+		go func() {
+			_, err := b1.reconcileBytesWithHooks(ctx, true, nil, func(_ int, _ time.Duration) {
+				b1PauseOnce.Do(func() {
+					close(b1Paused)
+					<-releaseB1
+				})
+			})
+			b1Done <- err
+		}()
+
+		<-b1Paused
+		taintedGen, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_gen").Int64()
+
+		// Inject a genuinely tainted partial ready enqueue during taintedGen (after barrier_add, before HSET meta)!
+		partialMsg := sampleTestMsg("taint_partial_ready", 512)
+		rawP, _ := json.Marshal(&redisContentPayload{
+			ID: partialMsg.ID, From: partialMsg.From, To: partialMsg.To,
+			Subject: partialMsg.Subject, Text: partialMsg.Text, EnqueuedAt: time.Now().UTC(),
+		})
+		pLen := int64(len(rawP))
+		_ = b2.client.HSet(ctx, b2.keys.payloads, partialMsg.ID, string(rawP)).Err()
+		_, err := b2.client.XAdd(ctx, &redis.XAddArgs{
+			Stream: b2.keys.stream,
+			Values: map[string]any{"id": partialMsg.ID},
+		}).Result()
+		if err != nil {
+			close(releaseB1)
+			t.Fatalf("XAdd partial: %v", err)
+		}
+		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "acc_stream", pLen).Err()
+
+		// b2 recovers partial enqueue via Dequeue() -> MUST invalidate taintedGen and establish exact bytes!
+		got, err := b2.Dequeue(ctx)
+		if err != nil || got.ID != partialMsg.ID {
+			close(releaseB1)
+			t.Fatalf("b2 Dequeue partial: msg=%+v err=%v", got, err)
+		}
+		// Release b1: its next chunk sees -1 (taintedGen invalidated), and b1 cooperatively converges!
+		close(releaseB1)
+		if err := <-b1Done; err != nil {
+			t.Fatalf("b1 failed to converge after tainted generation invalidation: %v", err)
+		}
+
+		completedGen, _ := b2.client.HGet(ctx, b2.keys.bytes, "recon_completed_gen").Int64()
+		if completedGen <= taintedGen {
+			t.Fatalf("expected taintedGen=%d to be invalidated and replaced by clean completed gen > %d, got %d",
+				taintedGen, taintedGen, completedGen)
+		}
+		if gotStream := getRedisBucketBytes(t, b2, "stream"); gotStream != pLen {
+			t.Fatalf("expected exact stream bytes=%d (no double-count/undercount), got %d", pLen, gotStream)
+		}
+		if gotSched := getRedisBucketBytes(t, b2, "scheduled"); gotSched != wantSched {
+			t.Fatalf("expected exact scheduled bytes=%d, got %d", wantSched, gotSched)
+		}
+		_ = b2.Ack(ctx, got.ReceiptID())
+	})
+
+	// 4. Crashed sweep owner lease expiry takeover + zombie owner fencing (-1).
+	t.Run("crashed_owner_lease_expiry_takeover_and_zombie_fencing", func(t *testing.T) {
+		ns := uniqueTestNamespace(t, "rt05i_crash")
+		b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+		b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+		b2.reconLeaseTTL = 250 * time.Millisecond
+
+		msg := sampleTestMsg("crash_takeover_msg", 320)
+		if err := b1.Enqueue(ctx, msg); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		rawM, _ := b1.client.HGet(ctx, b1.keys.meta, msg.ID).Result()
+		var m redisMessageMeta
+		_ = json.Unmarshal([]byte(rawM), &m)
+		_ = b1.client.HSet(ctx, b1.keys.bytes, "stream", "999999").Err()
+
+		// Simulate b1 acquiring sweep lease (250ms TTL) and dying abruptly (SIGKILL — no chunks, no abort).
+		startRes, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"start", b1.consumerName, int64(250),
+		).Int64Slice()
+		if err != nil || len(startRes) < 2 || startRes[0] != 1 {
+			t.Fatalf("simulated crashed owner start: res=%v err=%v", startRes, err)
+		}
+		deadGen := startRes[1]
+
+		// b2 waits cleanly for the 250ms lease to expire (does NOT prematurely supersede), takes over, and repairs!
+		t0 := time.Now()
+		repaired, err := b2.reconcileBytes(ctx, true)
+		elapsed := time.Since(t0)
+		if err != nil || !repaired {
+			t.Fatalf("expected b2 lease-expiry takeover to repair bytes: repaired=%v err=%v", repaired, err)
+		}
+		if elapsed < 200*time.Millisecond {
+			t.Fatalf("b2 superseded crashed owner before leaseTTL elapsed! elapsed=%v", elapsed)
+		}
+		if gotB := getRedisBucketBytes(t, b2, "stream"); gotB != m.PayloadBytes {
+			t.Fatalf("expected stream bytes=%d after takeover, got %d", m.PayloadBytes, gotB)
+		}
+
+		// Zombie b1 wakes up and attempts chunk/finish on deadGen -> BOTH MUST be fenced out (-1)!
+		if zChunk, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"chunk", deadGen, b1.consumerName, msg.ID,
+		).Int64(); err != nil || zChunk != -1 {
+			t.Fatalf("expected zombie chunk to return -1, got %d err=%v", zChunk, err)
+		}
+		if zFinish, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"finish", deadGen, b1.consumerName,
+		).Int64(); err != nil || zFinish != -1 {
+			t.Fatalf("expected zombie finish to return -1, got %d err=%v", zFinish, err)
+		}
+		if gotB := getRedisBucketBytes(t, b2, "stream"); gotB != m.PayloadBytes {
+			t.Fatalf("zombie altered stream bytes: got=%d want=%d", gotB, m.PayloadBytes)
+		}
 	})
 }
 
