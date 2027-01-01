@@ -5,15 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dropin-labs/drop-relay/internal/config"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -922,6 +926,7 @@ func TestRedisBuffer_FailureInjectionOOMWrongTypeAndReconcile_RT05b(t *testing.T
 	var m redisMessageMeta
 	_ = json.Unmarshal([]byte(rawMeta), &m)
 	m.Bucket = "scheduled"
+	m.ByteBucket = "scheduled"
 	corruptedMeta, _ := json.Marshal(&m)
 	_ = b.client.HSet(ctx, b.keys.meta, "msg_t02_mismatch", string(corruptedMeta)).Err()
 	_ = b.client.HIncrBy(ctx, b.keys.bytes, "stream", -m.PayloadBytes).Err()
@@ -1499,6 +1504,954 @@ func TestRedisBuffer_ClusterAll11ScriptsAndTopologyValidation_RT04(t *testing.T)
 	}
 	if repaired["orphan_payload_deleted"] != 1 {
 		t.Fatalf("expected cluster reconcileEntry to repair 1 orphan payload, got %+v", repaired)
+	}
+}
+
+// ── Gate 1 Review Adversarial Tests (RT-05d, RT-05e, RT-05f, RT-04b) ──────────
+
+// TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d exercises EVERY
+// intermediate crash/partial-mutation state in nackDLQScript, replayDLQScript,
+// promoteDueScript, enqueueReadyScript, and orphan DLQ entries, asserting stream
+// membership, PEL ownership, metadata pointers, payload survival, and byte counters.
+func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T) {
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	readMeta := func(t *testing.T, b *RedisBuffer, id string) redisMessageMeta {
+		t.Helper()
+		raw, err := b.client.HGet(ctx, b.keys.meta, id).Result()
+		if err != nil {
+			t.Fatalf("HGet meta %s: %v", id, err)
+		}
+		var m redisMessageMeta
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatalf("unmarshal meta %s: %v", id, err)
+		}
+		return m
+	}
+
+	t.Run("dlq_after_xadd_before_xack_xdel", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "dlq1"), RedisBufferOptions{
+			ClaimMinIdle:    100 * time.Millisecond,
+			PromoteInterval: 10 * time.Minute,
+		})
+		if err := b.Enqueue(ctx, sampleTestMsg("msg_dlq_p1", 512)); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		got, err := b.Dequeue(ctx)
+		if err != nil {
+			t.Fatalf("Dequeue: %v", err)
+		}
+		beforeMeta := readMeta(t, b, got.ID)
+
+		// Simulate crash immediately after XADD dlq (before XACK, XDEL stream, HSET meta, move_bytes).
+		did, err := b.client.XAdd(ctx, &redis.XAddArgs{
+			Stream: b.keys.dlq,
+			Values: map[string]any{"id": got.ID, "reason": "permanent_smtp_error", "error": "550 simulated", "failed_at": fmt.Sprintf("%d", time.Now().UTC().UnixMilli())},
+		}).Result()
+		if err != nil {
+			t.Fatalf("XAdd dlq: %v", err)
+		}
+
+		repaired, err := b.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if repaired["partial_dlq_repaired"] != 1 {
+			t.Fatalf("expected partial_dlq_repaired=1, got %+v", repaired)
+		}
+		if xlen, _ := b.client.XLen(ctx, b.keys.stream).Result(); xlen != 0 {
+			t.Fatalf("expected stream XLEN=0, got %d", xlen)
+		}
+		if pend, _ := b.client.XPending(ctx, b.keys.stream, b.group).Result(); pend.Count != 0 {
+			t.Fatalf("expected PEL=0, got %d", pend.Count)
+		}
+		if dlen, _ := b.client.XLen(ctx, b.keys.dlq).Result(); dlen != 1 {
+			t.Fatalf("expected dlq XLEN=1, got %d", dlen)
+		}
+		if exists, _ := b.client.HExists(ctx, b.keys.payloads, got.ID).Result(); !exists {
+			t.Fatalf("payload was lost during partial DLQ reconciliation")
+		}
+		afterMeta := readMeta(t, b, got.ID)
+		if afterMeta.Bucket != "dlq" || afterMeta.ByteBucket != "dlq" || afterMeta.DLQID != did || afterMeta.StreamID != "" {
+			t.Fatalf("unexpected repaired meta: %+v (want dlq_id=%s)", afterMeta, did)
+		}
+		if getRedisBucketBytes(t, b, "stream") != 0 || getRedisBucketBytes(t, b, "dlq") != beforeMeta.PayloadBytes {
+			t.Fatalf("unexpected bytes after DLQ-1 repair: stream=%d dlq=%d want=%d",
+				getRedisBucketBytes(t, b, "stream"), getRedisBucketBytes(t, b, "dlq"), beforeMeta.PayloadBytes)
+		}
+	})
+
+	t.Run("dlq_after_xdel_before_meta_update_aged_no_silent_loss", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "dlq2"), RedisBufferOptions{
+			ClaimMinIdle:    100 * time.Millisecond,
+			PromoteInterval: 10 * time.Minute,
+		})
+		if err := b.Enqueue(ctx, sampleTestMsg("msg_dlq_p2", 640)); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		got, err := b.Dequeue(ctx)
+		if err != nil {
+			t.Fatalf("Dequeue: %v", err)
+		}
+		// Age created_at_ms past minOrphanAgeMs to PROVE Reconcile never mistakenly orphan-deletes it!
+		m := readMeta(t, b, got.ID)
+		m.CreatedAtMs = time.Now().Add(-2 * time.Hour).UnixMilli()
+		rawAged, _ := json.Marshal(&m)
+		_ = b.client.HSet(ctx, b.keys.meta, got.ID, string(rawAged)).Err()
+
+		// Simulate crash AFTER XADD dlq + XACK + XDEL stream, BEFORE HSET meta (meta still says stream, dlq_id="").
+		did, err := b.client.XAdd(ctx, &redis.XAddArgs{
+			Stream: b.keys.dlq,
+			Values: map[string]any{"id": got.ID, "reason": "max_attempts", "error": "451 exhausted", "failed_at": fmt.Sprintf("%d", time.Now().UTC().UnixMilli())},
+		}).Result()
+		if err != nil {
+			t.Fatalf("XAdd dlq: %v", err)
+		}
+		_ = b.client.XAck(ctx, b.keys.stream, b.group, got.AckToken).Err()
+		_ = b.client.XDel(ctx, b.keys.stream, got.AckToken).Err()
+
+		repaired, err := b.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if repaired["partial_dlq_repaired"] != 1 || repaired["orphan_meta_deleted"] != 0 {
+			t.Fatalf("expected partial_dlq_repaired=1 and orphan_meta_deleted=0, got %+v", repaired)
+		}
+		if exists, _ := b.client.HExists(ctx, b.keys.payloads, got.ID).Result(); !exists {
+			t.Fatalf("CRITICAL: payload silently deleted during DLQ-2 reconciliation")
+		}
+		afterMeta := readMeta(t, b, got.ID)
+		if afterMeta.Bucket != "dlq" || afterMeta.ByteBucket != "dlq" || afterMeta.DLQID != did || afterMeta.StreamID != "" {
+			t.Fatalf("unexpected meta after DLQ-2 repair: %+v", afterMeta)
+		}
+		if getRedisBucketBytes(t, b, "stream") != 0 || getRedisBucketBytes(t, b, "dlq") != m.PayloadBytes {
+			t.Fatalf("unexpected bytes after DLQ-2 repair: stream=%d dlq=%d",
+				getRedisBucketBytes(t, b, "stream"), getRedisBucketBytes(t, b, "dlq"))
+		}
+		dlqList, err := b.ListDLQ(ctx, 5)
+		if err != nil || len(dlqList) != 1 || dlqList[0].MessageID != got.ID || dlqList[0].Bytes != m.PayloadBytes {
+			t.Fatalf("ListDLQ after DLQ-2 repair: %+v err=%v", dlqList, err)
+		}
+	})
+
+	t.Run("dlq_after_meta_before_bytes_move", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "dlq3"), RedisBufferOptions{
+			ClaimMinIdle:    100 * time.Millisecond,
+			PromoteInterval: 10 * time.Minute,
+		})
+		_ = b.Enqueue(ctx, sampleTestMsg("msg_dlq_p3", 700))
+		got, _ := b.Dequeue(ctx)
+		m := readMeta(t, b, got.ID)
+		did, _ := b.client.XAdd(ctx, &redis.XAddArgs{
+			Stream: b.keys.dlq,
+			Values: map[string]any{"id": got.ID, "reason": "max_attempts", "error": "err", "failed_at": fmt.Sprintf("%d", time.Now().UTC().UnixMilli())},
+		}).Result()
+		_ = b.client.XAck(ctx, b.keys.stream, b.group, got.AckToken).Err()
+		_ = b.client.XDel(ctx, b.keys.stream, got.AckToken).Err()
+		// First HSET meta wrote bucket="dlq", dlq_id=did, byte_bucket="stream", then crashed BEFORE move_bytes.
+		m.Bucket = "dlq"
+		m.ByteBucket = "stream"
+		m.StreamID = ""
+		m.DLQID = did
+		rawPartial, _ := json.Marshal(&m)
+		_ = b.client.HSet(ctx, b.keys.meta, got.ID, string(rawPartial)).Err()
+
+		repaired, err := b.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if repaired["partial_dlq_repaired"] != 1 {
+			t.Fatalf("expected partial_dlq_repaired=1, got %+v", repaired)
+		}
+		afterMeta := readMeta(t, b, got.ID)
+		if afterMeta.ByteBucket != "dlq" || getRedisBucketBytes(t, b, "stream") != 0 || getRedisBucketBytes(t, b, "dlq") != m.PayloadBytes {
+			t.Fatalf("byte drift not repaired: meta=%+v stream=%d dlq=%d",
+				afterMeta, getRedisBucketBytes(t, b, "stream"), getRedisBucketBytes(t, b, "dlq"))
+		}
+	})
+
+	t.Run("replay_after_xadd_before_xdel_dlq", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rep1"), RedisBufferOptions{
+			ClaimMinIdle:    100 * time.Millisecond,
+			PromoteInterval: 10 * time.Minute,
+		})
+		_ = b.Enqueue(ctx, sampleTestMsg("msg_rep_p1", 512))
+		got, _ := b.Dequeue(ctx)
+		_ = b.Nack(ctx, got.ReceiptID(), MarkPermanent(errors.New("550 perm")))
+		dlqMeta := readMeta(t, b, got.ID)
+
+		// Simulate crash immediately after XADD stream in replayDLQScript (before XDEL dlq + HSET meta).
+		newSid, err := b.client.XAdd(ctx, &redis.XAddArgs{
+			Stream: b.keys.stream,
+			Values: map[string]any{"id": got.ID},
+		}).Result()
+		if err != nil {
+			t.Fatalf("XAdd stream: %v", err)
+		}
+
+		repaired, err := b.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if repaired["partial_replay_repaired"] != 1 {
+			t.Fatalf("expected partial_replay_repaired=1, got %+v", repaired)
+		}
+		if dlen, _ := b.client.XLen(ctx, b.keys.dlq).Result(); dlen != 0 {
+			t.Fatalf("expected dlq XLEN=0 after replay-1 repair, got %d", dlen)
+		}
+		if xlen, _ := b.client.XLen(ctx, b.keys.stream).Result(); xlen != 1 {
+			t.Fatalf("expected stream XLEN=1 after replay-1 repair, got %d", xlen)
+		}
+		afterMeta := readMeta(t, b, got.ID)
+		if afterMeta.Bucket != "stream" || afterMeta.ByteBucket != "stream" || afterMeta.StreamID != newSid || afterMeta.DLQID != "" || afterMeta.Attempts != 0 {
+			t.Fatalf("unexpected meta after replay-1 repair: %+v", afterMeta)
+		}
+		if getRedisBucketBytes(t, b, "dlq") != 0 || getRedisBucketBytes(t, b, "stream") != dlqMeta.PayloadBytes {
+			t.Fatalf("unexpected bytes after replay-1 repair: dlq=%d stream=%d",
+				getRedisBucketBytes(t, b, "dlq"), getRedisBucketBytes(t, b, "stream"))
+		}
+		// Must be cleanly consumable and ackable.
+		mOut, err := b.Dequeue(ctx)
+		if err != nil || mOut.ID != got.ID || len(mOut.Text) != 512 {
+			t.Fatalf("Dequeue after replay-1 repair failed: msg=%+v err=%v", mOut, err)
+		}
+		if err := b.Ack(ctx, mOut.ReceiptID()); err != nil {
+			t.Fatalf("Ack after replay-1 repair: %v", err)
+		}
+		if getRedisBucketBytes(t, b, "stream") != 0 || getRedisBucketBytes(t, b, "dlq") != 0 {
+			t.Fatalf("expected 0 bytes after full Ack")
+		}
+	})
+
+	t.Run("replay_after_xadd_preserves_active_pel_worker", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rep1b"), RedisBufferOptions{
+			ClaimMinIdle:    2 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+		_ = b.Enqueue(ctx, sampleTestMsg("msg_rep_pel", 400))
+		got, _ := b.Dequeue(ctx)
+		_ = b.Nack(ctx, got.ReceiptID(), MarkPermanent(errors.New("550 perm")))
+		dlqMeta := readMeta(t, b, got.ID)
+
+		// Replay added new stream entry and crashed before XDEL dlq; a worker already started consuming it!
+		newSid, _ := b.client.XAdd(ctx, &redis.XAddArgs{
+			Stream: b.keys.stream,
+			Values: map[string]any{"id": got.ID},
+		}).Result()
+		inFlight, err := b.Dequeue(ctx)
+		if err != nil || inFlight.AckToken != newSid {
+			t.Fatalf("expected worker to dequeue replayed entry %s, got %+v err=%v", newSid, inFlight, err)
+		}
+
+		repaired, err := b.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if repaired["partial_replay_repaired"] != 1 {
+			t.Fatalf("expected partial_replay_repaired=1, got %+v", repaired)
+		}
+		if dlen, _ := b.client.XLen(ctx, b.keys.dlq).Result(); dlen != 0 {
+			t.Fatalf("expected stale DLQ entry removed, got dlq=%d", dlen)
+		}
+		if pend, _ := b.client.XPending(ctx, b.keys.stream, b.group).Result(); pend.Count != 1 {
+			t.Fatalf("expected live worker PEL entry preserved, got pend=%d", pend.Count)
+		}
+		if getRedisBucketBytes(t, b, "dlq") != 0 || getRedisBucketBytes(t, b, "stream") != dlqMeta.PayloadBytes {
+			t.Fatalf("unexpected bytes: dlq=%d stream=%d", getRedisBucketBytes(t, b, "dlq"), getRedisBucketBytes(t, b, "stream"))
+		}
+		if err := b.Ack(ctx, inFlight.ReceiptID()); err != nil {
+			t.Fatalf("live worker Ack must succeed after reconcile: %v", err)
+		}
+		if getRedisBucketBytes(t, b, "stream") != 0 {
+			t.Fatalf("expected stream bytes=0 after Ack")
+		}
+	})
+
+	t.Run("replay_after_xdel_dlq_before_meta_update_aged_no_silent_loss", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rep2"), RedisBufferOptions{
+			ClaimMinIdle:    100 * time.Millisecond,
+			PromoteInterval: 10 * time.Minute,
+		})
+		_ = b.Enqueue(ctx, sampleTestMsg("msg_rep_p2", 768))
+		got, _ := b.Dequeue(ctx)
+		_ = b.Nack(ctx, got.ReceiptID(), MarkPermanent(errors.New("550 perm")))
+
+		// Age created_at_ms past minOrphanAgeMs to PROVE Reconcile never silently deletes it!
+		m := readMeta(t, b, got.ID)
+		m.CreatedAtMs = time.Now().Add(-2 * time.Hour).UnixMilli()
+		rawAged, _ := json.Marshal(&m)
+		_ = b.client.HSet(ctx, b.keys.meta, got.ID, string(rawAged)).Err()
+
+		// Simulate crash AFTER XADD stream + XDEL dlq, BEFORE HSET meta.
+		newSid, _ := b.client.XAdd(ctx, &redis.XAddArgs{
+			Stream: b.keys.stream,
+			Values: map[string]any{"id": got.ID},
+		}).Result()
+		_ = b.client.XDel(ctx, b.keys.dlq, m.DLQID).Err()
+
+		repaired, err := b.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if repaired["partial_replay_repaired"] != 1 || repaired["orphan_meta_deleted"] != 0 {
+			t.Fatalf("expected partial_replay_repaired=1 and orphan_meta_deleted=0, got %+v", repaired)
+		}
+		if exists, _ := b.client.HExists(ctx, b.keys.payloads, got.ID).Result(); !exists {
+			t.Fatalf("CRITICAL: payload silently deleted during Replay-2 reconciliation")
+		}
+		afterMeta := readMeta(t, b, got.ID)
+		if afterMeta.Bucket != "stream" || afterMeta.ByteBucket != "stream" || afterMeta.StreamID != newSid || afterMeta.DLQID != "" {
+			t.Fatalf("unexpected meta after replay-2 repair: %+v", afterMeta)
+		}
+		if getRedisBucketBytes(t, b, "dlq") != 0 || getRedisBucketBytes(t, b, "stream") != m.PayloadBytes {
+			t.Fatalf("unexpected bytes after replay-2: dlq=%d stream=%d",
+				getRedisBucketBytes(t, b, "dlq"), getRedisBucketBytes(t, b, "stream"))
+		}
+		mOut, err := b.Dequeue(ctx)
+		if err != nil || mOut.ID != got.ID || len(mOut.Text) != 768 {
+			t.Fatalf("Dequeue after replay-2 repair failed: %+v err=%v", mOut, err)
+		}
+		_ = b.Ack(ctx, mOut.ReceiptID())
+	})
+
+	t.Run("replay_after_meta_before_bytes_move_and_promote_enqueue_orphan_dlq", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rep3"), RedisBufferOptions{
+			ClaimMinIdle:    100 * time.Millisecond,
+			PromoteInterval: 10 * time.Minute,
+		})
+		// A. Replay-3: meta updated to bucket="stream", stream_id=sid, byte_bucket="dlq", bytes still in dlq.
+		_ = b.Enqueue(ctx, sampleTestMsg("msg_rep_p3", 300))
+		got, _ := b.Dequeue(ctx)
+		_ = b.Nack(ctx, got.ReceiptID(), MarkPermanent(errors.New("550 perm")))
+		m3 := readMeta(t, b, got.ID)
+		newSid, _ := b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.stream, Values: map[string]any{"id": got.ID}}).Result()
+		_ = b.client.XDel(ctx, b.keys.dlq, m3.DLQID).Err()
+		m3.Bucket = "stream"
+		m3.ByteBucket = "dlq"
+		m3.StreamID = newSid
+		m3.DLQID = ""
+		rawM3, _ := json.Marshal(&m3)
+		_ = b.client.HSet(ctx, b.keys.meta, got.ID, string(rawM3)).Err()
+
+		// B. Promote-1: inStream + inDelayed while oldBucket="scheduled".
+		schedMsg := sampleTestMsg("msg_prom_p1", 256)
+		schedMsg.SendAt = time.Now().UTC().Add(time.Hour)
+		_ = b.Enqueue(ctx, schedMsg)
+		_, _ = b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.stream, Values: map[string]any{"id": schedMsg.ID}}).Result()
+
+		// C. Partial enqueue: payload + stream entry exist without meta.
+		rawPayload := `{"id":"msg_enq_p1","from":"a@example.com","to":["b@example.com"],"subject":"S","text":"hello"}`
+		_ = b.client.HSet(ctx, b.keys.payloads, "msg_enq_p1", rawPayload).Err()
+		_, _ = b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.stream, Values: map[string]any{"id": "msg_enq_p1"}}).Result()
+
+		// D. Orphan DLQ entry with no meta and no payload.
+		_, _ = b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.dlq, Values: map[string]any{"id": "msg_dangling_dlq", "reason": "test"}}).Result()
+
+		repaired, err := b.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		for _, want := range []string{"partial_replay_repaired", "partial_promote_repaired", "partial_enqueue_repaired", "orphan_dlq_deleted"} {
+			if repaired[want] != 1 {
+				t.Fatalf("expected %s=1, got %+v", want, repaired)
+			}
+		}
+		if dlen, _ := b.client.XLen(ctx, b.keys.dlq).Result(); dlen != 0 {
+			t.Fatalf("expected dlq XLEN=0, got %d", dlen)
+		}
+		if zcard, _ := b.client.ZCard(ctx, b.keys.delayed).Result(); zcard != 0 {
+			t.Fatalf("expected delayed ZCARD=0, got %d", zcard)
+		}
+		if getRedisBucketBytes(t, b, "dlq") != 0 || getRedisBucketBytes(t, b, "scheduled") != 0 {
+			t.Fatalf("expected dlq/scheduled bytes=0, got dlq=%d sched=%d",
+				getRedisBucketBytes(t, b, "dlq"), getRedisBucketBytes(t, b, "scheduled"))
+		}
+		mProm := readMeta(t, b, schedMsg.ID)
+		mEnq := readMeta(t, b, "msg_enq_p1")
+		wantStreamBytes := m3.PayloadBytes + mProm.PayloadBytes + mEnq.PayloadBytes
+		if gotStreamBytes := getRedisBucketBytes(t, b, "stream"); gotStreamBytes != wantStreamBytes {
+			t.Fatalf("expected stream bytes=%d, got %d", wantStreamBytes, gotStreamBytes)
+		}
+	})
+}
+
+// faultyTCPProxy is a race-free TCP fault-injection proxy placed between one RedisBuffer
+// consumer and a real Redis 7 instance to simulate real partitions and half-open ambiguous commits.
+type faultyTCPProxy struct {
+	target        string
+	ln            net.Listener
+	cut           atomic.Bool
+	dropReplyOnce atomic.Bool
+
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func newFaultyTCPProxy(t *testing.T, redisURL string) (*faultyTCPProxy, string) {
+	t.Helper()
+	parsed, err := url.Parse(redisURL)
+	if err != nil {
+		t.Fatalf("parse redisURL: %v", err)
+	}
+	target := parsed.Host
+	if !strings.Contains(target, ":") {
+		target += ":6379"
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	p := &faultyTCPProxy{
+		target: target,
+		ln:     ln,
+		conns:  make(map[net.Conn]struct{}),
+	}
+	p.wg.Add(1)
+	go p.acceptLoop()
+	t.Cleanup(p.Close)
+
+	proxyURL := *parsed
+	proxyURL.Host = ln.Addr().String()
+	return p, proxyURL.String()
+}
+
+func (p *faultyTCPProxy) acceptLoop() {
+	defer p.wg.Done()
+	for {
+		c, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		if p.cut.Load() {
+			_ = c.Close()
+			continue
+		}
+		up, err := net.DialTimeout("tcp", p.target, 2*time.Second)
+		if err != nil {
+			_ = c.Close()
+			continue
+		}
+		p.mu.Lock()
+		if p.closed || p.cut.Load() {
+			p.mu.Unlock()
+			_ = c.Close()
+			_ = up.Close()
+			continue
+		}
+		p.conns[c] = struct{}{}
+		p.conns[up] = struct{}{}
+		p.mu.Unlock()
+
+		p.wg.Add(2)
+		go func() {
+			defer p.wg.Done()
+			_, _ = io.Copy(up, c)
+			_ = up.Close()
+			_ = c.Close()
+			p.untrack(c, up)
+		}()
+		go func() {
+			defer p.wg.Done()
+			buf := make([]byte, 32*1024)
+			for {
+				n, rErr := up.Read(buf)
+				if n > 0 {
+					if p.dropReplyOnce.CompareAndSwap(true, false) {
+						// Redis already executed the command and produced a reply;
+						// sever connection AND cut proxy before client receives it.
+						p.Cut()
+						return
+					}
+					if _, wErr := c.Write(buf[:n]); wErr != nil {
+						break
+					}
+				}
+				if rErr != nil {
+					break
+				}
+			}
+			_ = c.Close()
+			_ = up.Close()
+			p.untrack(c, up)
+		}()
+	}
+}
+
+func (p *faultyTCPProxy) untrack(c1, c2 net.Conn) {
+	p.mu.Lock()
+	delete(p.conns, c1)
+	delete(p.conns, c2)
+	p.mu.Unlock()
+}
+
+func (p *faultyTCPProxy) Cut() {
+	p.cut.Store(true)
+	p.mu.Lock()
+	for c := range p.conns {
+		_ = c.Close()
+		delete(p.conns, c)
+	}
+	p.mu.Unlock()
+}
+
+func (p *faultyTCPProxy) Restore() {
+	p.cut.Store(false)
+}
+
+func (p *faultyTCPProxy) ArmDropReplyOnce() {
+	p.dropReplyOnce.Store(true)
+}
+
+func (p *faultyTCPProxy) Close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
+	p.Cut()
+	_ = p.ln.Close()
+	p.wg.Wait()
+}
+
+// TestRedisBuffer_AckNackTransientFailureRecovery_RT05e verifies that failed Ack and Nack
+// operations NEVER stay protected by an ACTIVE_IN_FLIGHT heartbeat, complete idempotently on
+// quick reconnect without duplicates, and allow peer consumer XAUTOCLAIM recovery under partition.
+func TestRedisBuffer_AckNackTransientFailureRecovery_RT05e(t *testing.T) {
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	t.Run("failed_nack_stops_heartbeat_and_peer_recovers", func(t *testing.T) {
+		proxy, proxyURL := newFaultyTCPProxy(t, u)
+		ns := uniqueTestNamespace(t, "acknack_nack")
+
+		cA := newTestRedisBuffer(t, proxyURL, ns, RedisBufferOptions{
+			ClaimMinIdle:         180 * time.Millisecond,
+			PromoteInterval:      10 * time.Minute,
+			ParkedReattemptIntvl: 60 * time.Millisecond,
+		})
+		cB := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:         180 * time.Millisecond,
+			PromoteInterval:      10 * time.Minute,
+			ParkedReattemptIntvl: 60 * time.Millisecond,
+		})
+
+		if err := cB.Enqueue(ctx, sampleTestMsg("msg_nack_fail", 256)); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		mA, err := cA.Dequeue(ctx)
+		if err != nil {
+			t.Fatalf("cA Dequeue: %v", err)
+		}
+
+		// Sever cA's connection to Redis and trigger failed Nack.
+		proxy.Cut()
+		if err := cA.Nack(ctx, mA.ReceiptID(), errors.New("451 smtp temp")); err == nil {
+			t.Fatalf("expected cA Nack to fail while proxy is cut")
+		}
+		// Heartbeat MUST stop immediately!
+		if active := cA.snapshotActiveStreamIDs(); len(active) != 0 {
+			t.Fatalf("failed Nack must stop ACTIVE_IN_FLIGHT heartbeat immediately, got %v", active)
+		}
+
+		// Peer cB MUST reclaim msg_nack_fail after ClaimMinIdle and deliver+Ack cleanly.
+		dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		var mB *Message
+		for {
+			m, dErr := cB.Dequeue(dCtx)
+			if errors.Is(dErr, ErrTimeout) {
+				continue
+			}
+			if dErr != nil {
+				t.Fatalf("peer cB failed to recover msg after cA Nack failure: %v", dErr)
+			}
+			mB = m
+			break
+		}
+		if mB.ID != "msg_nack_fail" {
+			t.Fatalf("unexpected reclaimed message: %s", mB.ID)
+		}
+		if err := cB.Ack(ctx, mB.ReceiptID()); err != nil {
+			t.Fatalf("cB Ack: %v", err)
+		}
+
+		// Restore cA connectivity -> pending Nack retry receives ErrLeaseLost and clears local map.
+		proxy.Restore()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(cA.snapshotNonActiveLeases()) == 0 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if rem := cA.snapshotNonActiveLeases(); len(rem) != 0 {
+			t.Fatalf("expected cA pending Nack lease to clear after peer completion, got %d", len(rem))
+		}
+		if xlen, _ := cB.client.XLen(ctx, cB.keys.stream).Result(); xlen != 0 {
+			t.Fatalf("expected stream XLEN=0, got %d", xlen)
+		}
+		if getRedisBucketBytes(t, cB, "stream") != 0 {
+			t.Fatalf("expected stream bytes=0")
+		}
+	})
+
+	t.Run("failed_ack_brief_blip_retries_idempotently_zero_duplicate", func(t *testing.T) {
+		proxy, proxyURL := newFaultyTCPProxy(t, u)
+		ns := uniqueTestNamespace(t, "acknack_blip")
+
+		cA := newTestRedisBuffer(t, proxyURL, ns, RedisBufferOptions{
+			ClaimMinIdle:         2 * time.Second,
+			PromoteInterval:      10 * time.Minute,
+			ParkedReattemptIntvl: 60 * time.Millisecond,
+		})
+		if err := cA.Enqueue(ctx, sampleTestMsg("msg_ack_blip", 256)); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		mA, err := cA.Dequeue(ctx)
+		if err != nil {
+			t.Fatalf("Dequeue: %v", err)
+		}
+
+		// Cut Redis briefly right when Ack fires.
+		proxy.Cut()
+		if err := cA.Ack(ctx, mA.ReceiptID()); err == nil {
+			t.Fatalf("expected Ack to fail during TCP cut")
+		}
+		if active := cA.snapshotActiveStreamIDs(); len(active) != 0 {
+			t.Fatalf("failed Ack must NOT remain in ACTIVE_IN_FLIGHT heartbeats, got %v", active)
+		}
+
+		// Restore quickly (well before ClaimMinIdle=2s) -> pending Ack loop completes Ack cleanly.
+		time.Sleep(80 * time.Millisecond)
+		proxy.Restore()
+
+		inspector, _, _ := buildRedisClient(u, false)
+		defer inspector.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			xlen, _ := inspector.XLen(ctx, cA.keys.stream).Result()
+			if xlen == 0 && len(cA.snapshotNonActiveLeases()) == 0 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if xlen, _ := inspector.XLen(ctx, cA.keys.stream).Result(); xlen != 0 {
+			t.Fatalf("expected pending Ack retry to remove stream entry, got XLEN=%d", xlen)
+		}
+		if bStr, _ := inspector.HGet(ctx, cA.keys.bytes, "stream").Result(); bStr != "0" {
+			t.Fatalf("expected stream bytes=0 after pending Ack completion, got %q", bStr)
+		}
+	})
+
+	t.Run("failed_ack_prolonged_partition_peer_recovers_no_wedge", func(t *testing.T) {
+		proxy, proxyURL := newFaultyTCPProxy(t, u)
+		ns := uniqueTestNamespace(t, "acknack_part")
+
+		cA := newTestRedisBuffer(t, proxyURL, ns, RedisBufferOptions{
+			ClaimMinIdle:         180 * time.Millisecond,
+			PromoteInterval:      10 * time.Minute,
+			ParkedReattemptIntvl: 60 * time.Millisecond,
+		})
+		cB := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:         180 * time.Millisecond,
+			PromoteInterval:      10 * time.Minute,
+			ParkedReattemptIntvl: 60 * time.Millisecond,
+		})
+
+		_ = cB.Enqueue(ctx, sampleTestMsg("msg_ack_part", 200))
+		mA, err := cA.Dequeue(ctx)
+		if err != nil {
+			t.Fatalf("cA Dequeue: %v", err)
+		}
+
+		// Permanent partition for cA during Ack.
+		proxy.Cut()
+		if err := cA.Ack(ctx, mA.ReceiptID()); err == nil {
+			t.Fatalf("expected cA Ack to fail under partition")
+		}
+		if active := cA.snapshotActiveStreamIDs(); len(active) != 0 {
+			t.Fatalf("expected 0 active heartbeats after failed Ack")
+		}
+
+		// Peer cB MUST recover after ClaimMinIdle (no permanently wedged PEL entry).
+		dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		for {
+			m, dErr := cB.Dequeue(dCtx)
+			if errors.Is(dErr, ErrTimeout) {
+				continue
+			}
+			if dErr != nil {
+				t.Fatalf("peer cB failed to recover after prolonged Ack partition: %v", dErr)
+			}
+			if err := cB.Ack(ctx, m.ReceiptID()); err != nil {
+				t.Fatalf("cB Ack: %v", err)
+			}
+			break
+		}
+		if xlen, _ := cB.client.XLen(ctx, cB.keys.stream).Result(); xlen != 0 {
+			t.Fatalf("expected stream XLEN=0 after peer recovery, got %d", xlen)
+		}
+	})
+
+	t.Run("ambiguous_half_open_ack_commit_completes_idempotently", func(t *testing.T) {
+		proxy, proxyURL := newFaultyTCPProxy(t, u)
+		ns := uniqueTestNamespace(t, "acknack_ambig")
+
+		cA := newTestRedisBuffer(t, proxyURL, ns, RedisBufferOptions{
+			ClaimMinIdle:         2 * time.Second,
+			PromoteInterval:      10 * time.Minute,
+			ParkedReattemptIntvl: 60 * time.Millisecond,
+		})
+		_ = cA.Enqueue(ctx, sampleTestMsg("msg_ack_ambig", 256))
+		mA, err := cA.Dequeue(ctx)
+		if err != nil {
+			t.Fatalf("Dequeue: %v", err)
+		}
+
+		// Forward Ack to Redis so Redis commits XACK+XDEL, then drop reply before client sees it.
+		proxy.ArmDropReplyOnce()
+		if err := cA.Ack(ctx, mA.ReceiptID()); err == nil {
+			t.Fatalf("expected Ack to return transport error on dropped reply")
+		}
+
+		inspector, _, _ := buildRedisClient(u, false)
+		defer inspector.Close()
+		if xlen, _ := inspector.XLen(ctx, cA.keys.stream).Result(); xlen != 0 {
+			t.Fatalf("expected Redis server to have already committed Ack (XLEN=0), got %d", xlen)
+		}
+
+		// Restore proxy -> pending Ack retry receives 0 (already completed) and clears local state.
+		proxy.Restore()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(cA.snapshotNonActiveLeases()) == 0 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if rem := cA.snapshotNonActiveLeases(); len(rem) != 0 {
+			t.Fatalf("expected ambiguous committed Ack lease to clear cleanly, got %d", len(rem))
+		}
+	})
+}
+
+func readPrometheusCounter(t *testing.T, metricName string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("prometheus Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() == metricName {
+			var sum float64
+			for _, m := range mf.GetMetric() {
+				if c := m.GetCounter(); c != nil {
+					sum += c.GetValue()
+				}
+			}
+			return sum
+		}
+	}
+	return 0
+}
+
+// TestRedisBuffer_StartupAndPeriodicReconcileFailureHandling_RT05f verifies that startup
+// reconciliation fails closed when Redis state/types are broken, and periodic reconciliation
+// failures increment relay_redis_reconcile_errors_total visibly.
+func TestRedisBuffer_StartupAndPeriodicReconcileFailureHandling_RT05f(t *testing.T) {
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	// 1. Startup fail-closed when {tag}:dlq has WRONGTYPE.
+	nsBadDLQ := uniqueTestNamespace(t, "start_baddlq")
+	ksBadDLQ, _ := deriveRedisKeySet(nsBadDLQ)
+	rawClient, _, err := buildRedisClient(u, false)
+	if err != nil {
+		t.Fatalf("buildRedisClient: %v", err)
+	}
+	defer rawClient.Close()
+	cleanupRedisKeySet(t, rawClient, ksBadDLQ)
+	if err := rawClient.Set(ctx, ksBadDLQ.dlq, "corrupted_string_type", 0).Err(); err != nil {
+		t.Fatalf("inject bad dlq type: %v", err)
+	}
+	beforeErrs := readPrometheusCounter(t, "relay_redis_reconcile_errors_total")
+	if _, err := NewRedisBufferWithOptions(u, nsBadDLQ, "g", RedisBufferOptions{}); err == nil || !strings.Contains(err.Error(), "startup reconciliation failed") {
+		t.Fatalf("expected fail-closed startup reconciliation error, got %v", err)
+	}
+	if afterErrs := readPrometheusCounter(t, "relay_redis_reconcile_errors_total"); afterErrs <= beforeErrs {
+		t.Fatalf("expected relay_redis_reconcile_errors_total to increment on startup failure (%v -> %v)", beforeErrs, afterErrs)
+	}
+
+	// 2. Startup fail-closed when {tag}:bytes has WRONGTYPE.
+	nsBadBytes := uniqueTestNamespace(t, "start_badbytes")
+	ksBadBytes, _ := deriveRedisKeySet(nsBadBytes)
+	cleanupRedisKeySet(t, rawClient, ksBadBytes)
+	_ = rawClient.Set(ctx, ksBadBytes.bytes, "not_a_hash", 0).Err()
+	if _, err := NewRedisBufferWithOptions(u, nsBadBytes, "g", RedisBufferOptions{}); err == nil {
+		t.Fatalf("expected fail-closed startup error on WRONGTYPE {tag}:bytes")
+	}
+
+	// 3. Periodic reconciliation failure increments relay_redis_reconcile_errors_total.
+	nsPeriodic := uniqueTestNamespace(t, "periodic_err")
+	b := newTestRedisBuffer(t, u, nsPeriodic, RedisBufferOptions{
+		ClaimMinIdle:      200 * time.Millisecond,
+		PromoteInterval:   10 * time.Minute,
+		ReconcileInterval: 60 * time.Millisecond,
+	})
+	baseMetric := readPrometheusCounter(t, "relay_redis_reconcile_errors_total")
+	// Inject WRONGTYPE on {tag}:dlq after startup -> next periodic tick MUST fail and increment counter.
+	_ = b.client.Del(ctx, b.keys.dlq).Err()
+	if err := b.client.Set(ctx, b.keys.dlq, "corrupted_periodic", 0).Err(); err != nil {
+		t.Fatalf("inject periodic bad dlq: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if readPrometheusCounter(t, "relay_redis_reconcile_errors_total") > baseMetric {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := readPrometheusCounter(t, "relay_redis_reconcile_errors_total"); got <= baseMetric {
+		t.Fatalf("expected periodic reconciliation failure to increment relay_redis_reconcile_errors_total (%v -> %v)", baseMetric, got)
+	}
+}
+
+// TestRedisBuffer_ClusterPrimaryFailover_RT04b verifies coordinated primary-to-replica
+// failover (CLUSTER FAILOVER) on a 6-node (3 primary + 3 replica) Redis 7 Cluster:
+// in-flight PEL ack, delayed promotion, and new enqueue/dequeue/ack all continue cleanly
+// on the newly promoted primary after MOVED slot rerouting.
+func TestRedisBuffer_ClusterPrimaryFailover_RT04b(t *testing.T) {
+	if os.Getenv("TEST_REDIS_CLUSTER_FAILOVER") != "1" {
+		t.Skip("skipping live 6-node Redis 7 Cluster failover test (set TEST_REDIS_CLUSTER_FAILOVER=1)")
+	}
+	clusterURLs := requireTestRedisClusterURL(t)
+	ctx := context.Background()
+	ns := uniqueTestNamespace(t, "cluster_failover_rt04b")
+
+	b := newTestRedisBuffer(t, clusterURLs, ns, RedisBufferOptions{
+		ClusterMode:       true,
+		MaxAttempts:       2,
+		ClaimMinIdle:      200 * time.Millisecond,
+		PromoteInterval:   50 * time.Millisecond,
+		MaxMessageSize:    1024 * 1024,
+		MaxBufferBytes:    32 * 1024 * 1024,
+		MaxScheduledBytes: 32 * 1024 * 1024,
+		MaxDLQBytes:       16 * 1024 * 1024,
+	})
+
+	// Enqueue one ready message (held in PEL during failover) and one scheduled message.
+	if err := b.Enqueue(ctx, sampleTestMsg("fo_inflight_1", 512)); err != nil {
+		t.Fatalf("Enqueue fo_inflight_1: %v", err)
+	}
+	mInFlight, err := b.Dequeue(ctx)
+	if err != nil {
+		t.Fatalf("Dequeue fo_inflight_1: %v", err)
+	}
+	sched := sampleTestMsg("fo_sched_2", 512)
+	sched.SendAt = time.Now().UTC().Add(250 * time.Millisecond)
+	if err := b.Enqueue(ctx, sched); err != nil {
+		t.Fatalf("Enqueue fo_sched_2: %v", err)
+	}
+
+	// Discover current primary and replica owning b.keys.slot via CLUSTER SLOTS.
+	clusterClient, ok := b.client.(*redis.ClusterClient)
+	if !ok {
+		t.Fatalf("expected *redis.ClusterClient")
+	}
+	findSlotOwner := func() (primaryAddr, replicaAddr string) {
+		slots, err := clusterClient.ClusterSlots(ctx).Result()
+		if err != nil {
+			t.Fatalf("ClusterSlots: %v", err)
+		}
+		slot := int(b.keys.slot)
+		for _, s := range slots {
+			if slot >= s.Start && slot <= s.End {
+				if len(s.Nodes) >= 1 {
+					primaryAddr = s.Nodes[0].Addr
+				}
+				if len(s.Nodes) >= 2 {
+					replicaAddr = s.Nodes[1].Addr
+				}
+				return primaryAddr, replicaAddr
+			}
+		}
+		t.Fatalf("slot %d not found in CLUSTER SLOTS", slot)
+		return "", ""
+	}
+
+	oldPrimary, replicaAddr := findSlotOwner()
+	if replicaAddr == "" {
+		t.Fatalf("Cluster slot %d has no replica (6-node cluster with --cluster-replicas 1 required)", b.keys.slot)
+	}
+	t.Logf("Triggering coordinated CLUSTER FAILOVER for slot %d: oldPrimary=%s -> replica=%s", b.keys.slot, oldPrimary, replicaAddr)
+
+	repClient := redis.NewClient(&redis.Options{Addr: replicaAddr})
+	defer repClient.Close()
+	if err := repClient.ClusterFailover(ctx).Err(); err != nil {
+		t.Fatalf("CLUSTER FAILOVER on replica %s failed: %v", replicaAddr, err)
+	}
+
+	// Wait for replicaAddr to become the new primary for b.keys.slot.
+	promoted := false
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		clusterClient.ReloadState(ctx)
+		curPrimary, _ := findSlotOwner()
+		if curPrimary == replicaAddr {
+			promoted = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !promoted {
+		t.Fatalf("replica %s did not take over primary role for slot %d within timeout", replicaAddr, b.keys.slot)
+	}
+	t.Logf("Failover complete: newPrimary=%s owns slot %d", replicaAddr, b.keys.slot)
+
+	// 1. Ack the pre-failover in-flight PEL entry against the newly promoted primary.
+	if err := b.Ack(ctx, mInFlight.ReceiptID()); err != nil {
+		t.Fatalf("Ack pre-failover PEL message on new primary failed: %v", err)
+	}
+
+	// 2. Wait for pre-failover scheduled message to promote & dequeue on the new primary.
+	dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		mSched, dErr := b.Dequeue(dCtx)
+		if errors.Is(dErr, ErrTimeout) {
+			continue
+		}
+		if dErr != nil {
+			t.Fatalf("Dequeue scheduled message after failover failed: %v", dErr)
+		}
+		if mSched.ID != "fo_sched_2" || len(mSched.Text) != 512 {
+			t.Fatalf("unexpected scheduled message after failover: %+v", mSched)
+		}
+		if err := b.Ack(ctx, mSched.ReceiptID()); err != nil {
+			t.Fatalf("Ack scheduled message after failover: %v", err)
+		}
+		break
+	}
+
+	// 3. New post-failover Enqueue -> Dequeue -> Ack succeeds cleanly with zero leaked bytes.
+	if err := b.Enqueue(ctx, sampleTestMsg("fo_post_3", 256)); err != nil {
+		t.Fatalf("post-failover Enqueue: %v", err)
+	}
+	mPost, err := b.Dequeue(ctx)
+	if err != nil || mPost.ID != "fo_post_3" {
+		t.Fatalf("post-failover Dequeue: %+v err=%v", mPost, err)
+	}
+	if err := b.Ack(ctx, mPost.ReceiptID()); err != nil {
+		t.Fatalf("post-failover Ack: %v", err)
+	}
+	if getRedisBucketBytes(t, b, "stream") != 0 || getRedisBucketBytes(t, b, "scheduled") != 0 {
+		t.Fatalf("expected 0 bytes after failover operations")
 	}
 }
 

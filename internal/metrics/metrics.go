@@ -240,6 +240,25 @@ var (
 		},
 		[]string{"action"},
 	)
+
+	// RedisReconcileErrorsTotal counts failed startup or periodic Redis reconciliation runs.
+	RedisReconcileErrorsTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "relay",
+			Name:      "redis_reconcile_errors_total",
+			Help:      "Total count of failed Redis startup or periodic reconciliation attempts.",
+		},
+	)
+
+	// RedisAckNackErrorsTotal counts Redis command/network errors encountered during Ack or Nack transitions.
+	RedisAckNackErrorsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "relay",
+			Name:      "redis_ack_nack_errors_total",
+			Help:      "Total count of transient or command errors encountered during Redis Ack/Nack operations.",
+		},
+		[]string{"op"},
+	)
 )
 
 var registerRedisMetricsOnce sync.Once
@@ -260,6 +279,8 @@ func RegisterRedisMetrics() {
 			RedisPromotedTotal,
 			RedisReclaimedTotal,
 			RedisReconciledTotal,
+			RedisReconcileErrorsTotal,
+			RedisAckNackErrorsTotal,
 		)
 	})
 }

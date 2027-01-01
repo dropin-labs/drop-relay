@@ -49,11 +49,11 @@ jobs:
           go-version-file: 'go.mod'
           cache: true
 
-      - name: Run Standalone Redis 7 & 3-Node Cluster Tests (with race detector)
+      - name: Run Standalone Redis 7 & 6-Node Cluster Failover Tests (with race detector)
         run: |
           set -euo pipefail
           cleanup() {
-            docker rm -f ci-redis7-standalone ci-rc-1 ci-rc-2 ci-rc-3 >/dev/null 2>&1 || true
+            docker rm -f ci-redis7-standalone ci-rc-1 ci-rc-2 ci-rc-3 ci-rc-4 ci-rc-5 ci-rc-6 >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
 
@@ -71,28 +71,32 @@ jobs:
 
           docker rm -f ci-redis7-standalone >/dev/null 2>&1 || true
 
-          echo "==> 2. 3-Node Redis 7 Cluster (17001-17003, 256mb, noeviction)"
-          for p in 17001 17002 17003; do
+          echo "==> 2. 6-Node Redis 7 Cluster (3 primaries + 3 replicas, 17001-17006, 256mb, noeviction)"
+          for p in 17001 17002 17003 17004 17005 17006; do
             idx=$((p - 17000))
             docker run -d --name "ci-rc-${idx}" --network host redis:7-alpine \
               redis-server --port "$p" --bind 127.0.0.1 \
               --cluster-enabled yes --cluster-config-file "nodes-${p}.conf" --cluster-node-timeout 5000 \
               --appendonly no --maxmemory 256mb --maxmemory-policy noeviction >/dev/null
           done
-          for p in 17001 17002 17003; do
+          for p in 17001 17002 17003 17004 17005 17006; do
             for i in $(seq 1 30); do
               if docker exec ci-rc-1 redis-cli -h 127.0.0.1 -p "$p" ping 2>/dev/null | grep -q PONG; then break; fi
               sleep 0.2
             done
           done
-          docker exec ci-rc-1 redis-cli --cluster create 127.0.0.1:17001 127.0.0.1:17002 127.0.0.1:17003 --cluster-replicas 0 --cluster-yes >/dev/null
+          docker exec ci-rc-1 redis-cli --cluster create \
+            127.0.0.1:17001 127.0.0.1:17002 127.0.0.1:17003 \
+            127.0.0.1:17004 127.0.0.1:17005 127.0.0.1:17006 \
+            --cluster-replicas 1 --cluster-yes >/dev/null
           for i in $(seq 1 40); do
             if docker exec ci-rc-1 redis-cli -h 127.0.0.1 -p 17001 cluster info 2>/dev/null | grep -q "cluster_state:ok"; then break; fi
             sleep 0.25
           done
 
-          TEST_REDIS_CLUSTER_ADDRS="redis://127.0.0.1:17001,redis://127.0.0.1:17002,redis://127.0.0.1:17003" \
-          go test -v -race -count=1 ./internal/buffer -run TestRedisBuffer_ClusterAll11ScriptsAndTopologyValidation_RT04
+          TEST_REDIS_CLUSTER_ADDRS="redis://127.0.0.1:17001,redis://127.0.0.1:17002,redis://127.0.0.1:17003,redis://127.0.0.1:17004,redis://127.0.0.1:17005,redis://127.0.0.1:17006" \
+          TEST_REDIS_CLUSTER_FAILOVER=1 \
+          go test -v -race -count=1 ./internal/buffer -run 'TestRedisBuffer_Cluster'
 
   security-scan-fs:
     name: DevSecOps Trivy Filesystem Scan
