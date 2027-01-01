@@ -278,16 +278,16 @@ end
 -- because an interrupted script may have already mutated acc_<bucket> (e.g. via barrier_add
 -- or barrier_move) before failing to persist metadata. Advancing recon_gen and clearing
 -- recon_in_progress/recon_owner atomically fences out any in-progress peer sweep so a tainted
--- (double-counted or understated) accumulator can NEVER commit; callers immediately invoke
--- reconcileBytes(ctx, true) to converge on a fresh clean generation.
+-- (double-counted or understated) accumulator can NEVER commit.
+-- CRITICAL: NEVER clear recon_del_dirty here — an unrelated entry repair must never erase
+-- evidence of an unfinished terminal deletion elsewhere in the same namespace!
 local function invalidate_active_recon(bytes_key)
 	local gen = recon_active_gen(bytes_key)
 	if gen > 0 then
 		redis.call('HSET', bytes_key,
 			'recon_gen', tostring(gen + 1),
 			'recon_in_progress', '0',
-			'recon_owner', '',
-			'recon_del_dirty', '0')
+			'recon_owner', '')
 	end
 end
 
@@ -300,11 +300,11 @@ local function barrier_add(bytes_key, m, bucket, delta)
 end
 
 -- Failure-safe two-phase deletion barrier bracket for terminal deletions (Ack, CancelScheduled, PurgeDLQ).
--- Arming recon_del_dirty BEFORE any destructive mutation and disarming it ONLY AFTER the active sweep
--- accumulator (acc_<bucket>) is adjusted guarantees that a partial Lua failure at ANY point in the
--- deletion — whether before deleting payload/meta or between deleting meta and adjusting acc_<bucket> —
--- leaves recon_del_dirty > 0 so the active sweep MUST invalidate and restart from ground-truth metadata
--- rather than committing overstated or understated totals.
+-- Arming recon_del_dirty (and advancing monotonic recon_del_seq) BEFORE any destructive mutation and
+-- disarming recon_del_dirty ONLY AFTER the active sweep accumulator (acc_<bucket>) is adjusted guarantees
+-- that a partial Lua failure at ANY point in the deletion leaves recon_del_dirty > 0. Evidence of that
+-- unfinished deletion is preserved across unrelated partial-entry repairs and sweep aborts until a full
+-- entry-discovery & tombstone-cleanup pass resolves all orphan tombstones at the matching recon_del_seq.
 local function barrier_del_begin(bytes_key, m)
 	if not m then
 		return 0
@@ -312,6 +312,7 @@ local function barrier_del_begin(bytes_key, m)
 	local gen = recon_active_gen(bytes_key)
 	if gen > 0 then
 		redis.call('HINCRBY', bytes_key, 'recon_del_dirty', 1)
+		redis.call('HINCRBY', bytes_key, 'recon_del_seq', 1)
 	end
 	return gen
 end
@@ -1187,10 +1188,12 @@ return 'ok'
 //
 // KEYS: [meta, bytes]
 // ARGV:
-//   mode='start':  ['start', owner, leaseTTLMs]         -> {1, gen, 0} (acquired) or {0, activeGen, remMs} (healthy peer active)
-//   mode='chunk':  ['chunk', gen, owner, id1..id64]     -> sweptCount (>=0) or -1 (fenced/invalidated); hard-rejects >64 IDs
-//   mode='finish': ['finish', gen, owner]               -> 1 (repaired), 0 (already exact), or -1 (fenced/invalidated)
-//   mode='abort':  ['abort', gen, owner]                -> 1 (aborted) or 0 (not active owner)
+//   mode='start':  ['start', owner, leaseTTLMs, clearDelSeq] -> {1, gen, 0} (acquired),
+//                                                               {0, activeGen, remMs} (healthy peer active), or
+//                                                               {-2, curGen, delSeq} (recon_del_dirty > 0: full tombstone cleanup required)
+//   mode='chunk':  ['chunk', gen, owner, id1..id64]          -> sweptCount (>=0), -1 (fenced), or -2 (deletion-dirty invalidated); hard-rejects >64 IDs
+//   mode='finish': ['finish', gen, owner]                    -> 1 (repaired), 0 (exact), -1 (fenced), or -2 (deletion-dirty invalidated)
+//   mode='abort':  ['abort', gen, owner]                     -> 1 (aborted) or 0 (not active owner); NEVER clears recon_del_dirty
 var reconcileBytesScript = redis.NewScript(luaHelpers + `
 local err = check_type(KEYS[1], 'hash') or check_type(KEYS[2], 'hash')
 if err then return err end
@@ -1200,22 +1203,39 @@ local mode = ARGV[1]
 if mode == 'start' then
 	local owner = ARGV[2] or ''
 	local leaseTTLMs = tonumber(ARGV[3]) or 15000
+	local clearDelSeq = tonumber(ARGV[4])
+	if clearDelSeq == nil then
+		clearDelSeq = -1
+	end
 	if leaseTTLMs < 100 then
 		leaseTTLMs = 100
 	end
 	local nowMs = redis_now_ms()
-	if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
-		local curGen = tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0
+	local curGen = tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0
+	local dirty = tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0
+	local delSeq = tonumber(redis.call('HGET', KEYS[2], 'recon_del_seq') or '0') or 0
+	if dirty > 0 then
+		if clearDelSeq < 0 or clearDelSeq ~= delSeq then
+			-- Unresolved deletion tombstones may exist: invalidate any active sweep WITHOUT
+			-- clearing recon_del_dirty and require full entry-cleanup at matching delSeq first.
+			if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
+				redis.call('HSET', KEYS[2],
+					'recon_gen', tostring(curGen + 1),
+					'recon_in_progress', '0',
+					'recon_owner', '')
+			end
+			return {-2, curGen, delSeq}
+		end
+	elseif redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
 		local hb = tonumber(redis.call('HGET', KEYS[2], 'recon_heartbeat_ms') or '0') or 0
-		local dirty = tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0
 		local ageMs = nowMs - hb
-		if curGen > 0 and ageMs < leaseTTLMs and dirty == 0 then
+		if curGen > 0 and ageMs < leaseTTLMs then
 			local remMs = leaseTTLMs - ageMs
 			if remMs < 1 then remMs = 1 end
 			return {0, curGen, remMs}
 		end
 	end
-	local gen = (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) + 1
+	local gen = curGen + 1
 	redis.call('HSET', KEYS[2],
 		'recon_gen', tostring(gen),
 		'recon_in_progress', '1',
@@ -1242,14 +1262,13 @@ if mode == 'chunk' then
 		return -1
 	end
 	if (tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0) > 0 then
-		-- A terminal deletion script (Ack/CancelScheduled/PurgeDLQ) failed mid-flight during this
-		-- generation before disarming recon_del_dirty; invalidate immediately so stale totals never commit.
+		-- A terminal deletion script failed mid-flight: invalidate this active generation
+		-- WITHOUT clearing recon_del_dirty so full tombstone cleanup runs before committing.
 		redis.call('HSET', KEYS[2],
 			'recon_gen', tostring(gen + 1),
 			'recon_in_progress', '0',
-			'recon_owner', '',
-			'recon_del_dirty', '0')
-		return -1
+			'recon_owner', '')
+		return -2
 	end
 	redis.call('HSET', KEYS[2], 'recon_heartbeat_ms', tostring(redis_now_ms()))
 	local dStream = 0
@@ -1300,13 +1319,13 @@ if mode == 'finish' then
 		return -1
 	end
 	if (tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0) > 0 then
-		-- Refuse to commit potentially overstated/understated accumulators after a partial deletion failure.
+		-- Refuse to commit potentially overstated/understated accumulators; preserve recon_del_dirty
+		-- so full tombstone cleanup must run before any fresh sweep can commit.
 		redis.call('HSET', KEYS[2],
 			'recon_gen', tostring(gen + 1),
 			'recon_in_progress', '0',
-			'recon_owner', '',
-			'recon_del_dirty', '0')
-		return -1
+			'recon_owner', '')
+		return -2
 	end
 	local accStream = tonumber(redis.call('HGET', KEYS[2], 'acc_stream') or '0') or 0
 	local accSched = tonumber(redis.call('HGET', KEYS[2], 'acc_scheduled') or '0') or 0
@@ -1340,10 +1359,11 @@ if mode == 'abort' then
 	if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1'
 		and (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) == gen
 		and (redis.call('HGET', KEYS[2], 'recon_owner') or '') == owner then
+		-- Release active sweep ownership WITHOUT clearing recon_del_dirty: aborting a cancelled
+		-- sweep does not clean up any interrupted deletion tombstones elsewhere in the namespace.
 		redis.call('HSET', KEYS[2],
 			'recon_in_progress', '0',
-			'recon_owner', '',
-			'recon_del_dirty', '0')
+			'recon_owner', '')
 		return 1
 	end
 	return 0
@@ -2645,6 +2665,35 @@ func (b *RedisBuffer) PurgeDLQBefore(ctx context.Context, cutoff time.Time) (int
 // replay, retry, promote, enqueue, pointer, and byte-bucket discrepancies without racing
 // concurrent producers or workers.
 func (b *RedisBuffer) Reconcile(ctx context.Context) (map[string]int, error) {
+	// Snapshot monotonic recon_del_seq BEFORE entry discovery/cleanup so Step 7 can atomically
+	// clear recon_del_dirty via CAS only if no newer partial deletion started after our scan.
+	delSeqBefore, seqErr := b.client.HGet(ctx, b.keys.bytes, "recon_del_seq").Int64()
+	if seqErr != nil && !errors.Is(seqErr, redis.Nil) {
+		return make(map[string]int), fmt.Errorf("reconcile read del seq %s: %w", b.keys.bytes, seqErr)
+	}
+
+	counts, err := b.reconcileEntriesOnly(ctx)
+	if err != nil {
+		return counts, err
+	}
+
+	// 7. Bounded O(64) generation-tagged byte reconciliation with concurrent write barrier.
+	bytesRepaired, bErr := b.reconcileBytesWithCleanedSeq(ctx, true, delSeqBefore, nil, nil)
+	if bErr != nil {
+		return counts, fmt.Errorf("reconcile bytes %s: %w", b.keys.bytes, bErr)
+	}
+	if bytesRepaired {
+		counts["bytes_reconciled"]++
+		metrics.RedisReconciledTotal.WithLabelValues("bytes_reconciled").Inc()
+		log.Printf("[WARN] Redis reconciler repaired aggregate byte counters for %s", b.keys.bytes)
+	}
+	return counts, nil
+}
+
+// reconcileEntriesOnly runs full paginated discovery across {tag}:stream, {tag}:dlq,
+// {tag}:delayed, {tag}:meta, and {tag}:payloads and invokes reconcileEntryScript on every
+// candidate message so orphan deletion tombstones and partial transitions are resolved.
+func (b *RedisBuffer) reconcileEntriesOnly(ctx context.Context) (map[string]int, error) {
 	counts := make(map[string]int)
 	minOrphanAgeMs := (2 * b.claimMinIdle).Milliseconds()
 	nowMs := time.Now().UTC().UnixMilli()
@@ -2801,16 +2850,6 @@ func (b *RedisBuffer) Reconcile(ctx context.Context) (map[string]int, error) {
 		}
 	}
 
-	// 7. Bounded O(chunkSize) generation-tagged byte reconciliation with concurrent write barrier.
-	bytesRepaired, bErr := b.reconcileBytes(ctx, true)
-	if bErr != nil {
-		return counts, fmt.Errorf("reconcile bytes %s: %w", b.keys.bytes, bErr)
-	}
-	if bytesRepaired {
-		counts["bytes_reconciled"]++
-		metrics.RedisReconciledTotal.WithLabelValues("bytes_reconciled").Inc()
-		log.Printf("[WARN] Redis reconciler repaired aggregate byte counters for %s", b.keys.bytes)
-	}
 	return counts, nil
 }
 
@@ -2863,6 +2902,16 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 	scanFn func(ctx context.Context, cursor uint64, count int64) ([]string, uint64, error),
 	onChunk func(batchLen int, dur time.Duration),
 ) (bool, error) {
+	return b.reconcileBytesWithCleanedSeq(ctx, waitForConvergence, -1, scanFn, onChunk)
+}
+
+func (b *RedisBuffer) reconcileBytesWithCleanedSeq(
+	ctx context.Context,
+	waitForConvergence bool,
+	initialCleanedDelSeq int64,
+	scanFn func(ctx context.Context, cursor uint64, count int64) ([]string, uint64, error),
+	onChunk func(batchLen int, dur time.Duration),
+) (bool, error) {
 	b.reconcileBytesMu.Lock()
 	defer b.reconcileBytesMu.Unlock()
 
@@ -2881,6 +2930,8 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 		leaseTTLMs = 100
 	}
 
+	cleanedDelSeq := initialCleanedDelSeq
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -2888,7 +2939,7 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 
 		startRes, err := reconcileBytesScript.Run(ctx, b.client,
 			[]string{b.keys.meta, b.keys.bytes},
-			"start", b.consumerName, leaseTTLMs,
+			"start", b.consumerName, leaseTTLMs, cleanedDelSeq,
 		).Int64Slice()
 		if err != nil {
 			return false, err
@@ -2897,25 +2948,43 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 			return false, fmt.Errorf("unexpected reconcileBytesScript start reply: %v", startRes)
 		}
 
-		acquired := startRes[0] == 1
+		status := startRes[0]
 		gen := startRes[1]
-		remMs := startRes[2]
+		aux := startRes[2]
 
-		if !acquired {
+		if status == -2 {
+			// Unresolved deletion failure (recon_del_dirty > 0) at monotonic delSeq=aux:
+			// a direct byte sweep MUST NOT clear recon_del_dirty or commit before full entry
+			// discovery/cleanup resolves every outstanding deletion tombstone.
+			if !waitForConvergence {
+				return false, nil
+			}
+			if _, eErr := b.reconcileEntriesOnly(ctx); eErr != nil {
+				return false, fmt.Errorf("escalated tombstone cleanup before byte sweep: %w", eErr)
+			}
+			cleanedDelSeq = aux
+			continue
+		}
+
+		if status == 0 {
 			// A healthy peer instance owns active generation `gen`. NEVER supersede it!
 			if !waitForConvergence {
 				return false, nil
 			}
-			converged, waitErr := b.waitForPeerReconcile(ctx, gen, time.Duration(remMs)*time.Millisecond, leaseTTL)
+			converged, waitErr := b.waitForPeerReconcile(ctx, gen, time.Duration(aux)*time.Millisecond, leaseTTL)
 			if waitErr != nil {
 				return false, waitErr
 			}
 			if converged {
 				return false, nil
 			}
-			// Peer sweep was genuinely invalidated, aborted, or its lease expired -> loop and acquire cleanly.
+			// Peer sweep was genuinely invalidated, aborted, dirty, or its lease expired -> loop cleanly.
 			continue
 		}
+
+		// Successfully acquired clean generation `gen` (recon_del_dirty is now 0).
+		// Reset cleanedDelSeq so any brand-new deletion failure during this sweep requires fresh cleanup.
+		cleanedDelSeq = -1
 
 		abortOwn := func() {
 			abortCtx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -2961,7 +3030,7 @@ func (b *RedisBuffer) reconcileBytesWithHooks(
 					return false, cErr
 				}
 				if swept < 0 {
-					// Fenced out because a genuine partial-state repair invalidated this generation (or lease expired).
+					// Fenced (-1) or deletion-dirty (-2): break and re-enter start (which escalates on -2).
 					invalidated = true
 					break
 				}
