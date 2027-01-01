@@ -59,10 +59,6 @@ func runServer() {
 	log.Printf("[INFO] Initializing drop-relay v%s (domain=%s, hostname=%s, buffer=%s, workers=%d)",
 		Version, cfg.Domain, cfg.Hostname, cfg.BufferType, cfg.DispatcherConcurrency)
 
-	if cfg.BufferType == "redis" {
-		log.Printf("[WARN] BUFFER_TYPE=redis currently has known production limitations (stream ID acking, retry/DLQ, PEL recovery — tracked in the open RedisBuffer rewrite issue). Use BUFFER_TYPE=disk for production durability until resolved.")
-	}
-
 	// Initialize Buffer Engine
 	buf, err := buffer.NewBuffer(cfg)
 	if err != nil {

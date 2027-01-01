@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -133,4 +134,132 @@ var (
 			Buckets:   []float64{0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0},
 		},
 	)
+
+	// RedisStreamWaiting reports unread messages currently waiting in the Redis stream (XLEN - XPENDING).
+	// Registered lazily via RegisterRedisMetrics so non-Redis deployments do not emit spurious Redis metrics.
+	RedisStreamWaiting = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "relay",
+			Name:      "redis_stream_waiting",
+			Help:      "Current count of unread messages waiting in the Redis stream (excluding PEL in-flight entries).",
+		},
+	)
+
+	// RedisInFlight reports the authoritative Redis consumer-group PEL pending entry count.
+	RedisInFlight = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "relay",
+			Name:      "redis_in_flight",
+			Help:      "Current count of unacknowledged in-flight entries in the Redis consumer group PEL.",
+		},
+	)
+
+	// RedisPayloadBytes tracks aggregate logical payload bytes stored per Redis bucket (stream, scheduled, dlq).
+	RedisPayloadBytes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "relay",
+			Name:      "redis_payload_bytes",
+			Help:      "Current aggregate logical payload bytes stored in Redis by bucket (stream, scheduled, dlq).",
+		},
+		[]string{"bucket"},
+	)
+
+	// RedisMaxBytes reports the configured maximum logical payload byte ceiling per Redis bucket.
+	RedisMaxBytes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "relay",
+			Name:      "redis_max_bytes",
+			Help:      "Configured maximum logical payload bytes ceiling in Redis by bucket (stream, scheduled, dlq).",
+		},
+		[]string{"bucket"},
+	)
+
+	// RedisDLQDepth reports the current number of dead-letter entries stored in the Redis DLQ stream.
+	RedisDLQDepth = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "relay",
+			Name:      "redis_dlq_depth",
+			Help:      "Current count of dead-lettered entries in the Redis DLQ stream.",
+		},
+	)
+
+	// RedisDLQFullTotal counts dead-letter admission rejections when the Redis DLQ reaches entry or byte capacity.
+	RedisDLQFullTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "relay",
+			Name:      "redis_dlq_full_total",
+			Help:      "Total count of dead-letter transitions blocked because the Redis DLQ reached entry or byte capacity.",
+		},
+	)
+
+	// RedisParkedEntries tracks PEL entries parked due to retry-queue or DLQ capacity saturation.
+	RedisParkedEntries = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "relay",
+			Name:      "redis_parked_entries",
+			Help:      "Current count of locally tracked Redis PEL entries parked due to capacity backpressure.",
+		},
+		[]string{"reason"},
+	)
+
+	// RedisPromoteDuration tracks execution latency of Redis delayed-to-stream promotion Lua calls.
+	RedisPromoteDuration = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: "relay",
+			Name:      "redis_promote_duration_seconds",
+			Help:      "Latency of Redis delayed-to-stream promotion Lua executions in seconds.",
+			Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1},
+		},
+	)
+
+	// RedisPromotedTotal counts messages promoted from the Redis delayed ZSET to the active stream.
+	RedisPromotedTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "relay",
+			Name:      "redis_promoted_total",
+			Help:      "Total count of scheduled and retry messages promoted from Redis delayed ZSET to the active stream.",
+		},
+	)
+
+	// RedisReclaimedTotal counts Redis PEL entries reclaimed via XAUTOCLAIM by outcome.
+	RedisReclaimedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "relay",
+			Name:      "redis_reclaimed_total",
+			Help:      "Total count of Redis PEL entries reclaimed via XAUTOCLAIM by outcome.",
+		},
+		[]string{"outcome"},
+	)
+
+	// RedisReconciledTotal counts partial-mutation repairs performed by the atomic Redis entry reconciler.
+	RedisReconciledTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "relay",
+			Name:      "redis_reconciled_total",
+			Help:      "Total count of atomic per-entry Redis state/byte reconciliation actions.",
+		},
+		[]string{"action"},
+	)
 )
+
+var registerRedisMetricsOnce sync.Once
+
+// RegisterRedisMetrics registers Redis-specific Prometheus collectors exactly once
+// when BUFFER_TYPE=redis is initialized, leaving disk/memory /metrics output untouched.
+func RegisterRedisMetrics() {
+	registerRedisMetricsOnce.Do(func() {
+		prometheus.MustRegister(
+			RedisStreamWaiting,
+			RedisInFlight,
+			RedisPayloadBytes,
+			RedisMaxBytes,
+			RedisDLQDepth,
+			RedisDLQFullTotal,
+			RedisParkedEntries,
+			RedisPromoteDuration,
+			RedisPromotedTotal,
+			RedisReclaimedTotal,
+			RedisReconciledTotal,
+		)
+	})
+}

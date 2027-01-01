@@ -221,7 +221,7 @@ func (d *Dispatcher) worker(_ int) {
 				case <-time.After(delay):
 				}
 			} else if delay > 200*time.Millisecond {
-				_ = d.buffer.Nack(context.Background(), msg.ID, fmt.Errorf("scheduled delivery not yet due (%s remaining)", delay))
+				_ = d.buffer.Nack(context.Background(), msg.ReceiptID(), fmt.Errorf("scheduled delivery not yet due (%s remaining)", delay))
 				continue
 			}
 		}
@@ -244,12 +244,12 @@ func (d *Dispatcher) worker(_ int) {
 			log.Printf("[ERROR] SMTP delivery failed: msg_id=%s attempt=%d permanent=%t smtp_code=%d latency_ms=%d err=%v",
 				msg.ID, msg.Attempts+1, permanent, code, duration.Milliseconds(), deliverErr)
 
-			if err := d.buffer.Nack(context.Background(), msg.ID, nackErr); err != nil && !errors.Is(err, buffer.ErrPermanent) {
+			if err := d.buffer.Nack(context.Background(), msg.ReceiptID(), nackErr); err != nil && !errors.Is(err, buffer.ErrPermanent) {
 				log.Printf("[WARN] Buffer Nack returned error for msg_id=%s: %v", msg.ID, err)
 			}
 		} else {
 			metrics.DeliveredTotal.WithLabelValues("sent").Inc()
-			if err := d.buffer.Ack(context.Background(), msg.ID); err != nil {
+			if err := d.buffer.Ack(context.Background(), msg.ReceiptID()); err != nil {
 				log.Printf("[WARN] Buffer Ack returned error for msg_id=%s: %v", msg.ID, err)
 			}
 		}
