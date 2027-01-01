@@ -107,15 +107,14 @@ type redisContentPayload struct {
 	EnqueuedAt time.Time         `json:"enqueued_at"`
 }
 
-// redisMessageMeta stores small mutable metadata (~180 B) and authoritative byte-accounting bucket.
+// redisMessageMeta stores small mutable metadata (~180 B) and authoritative queue bucket.
 // Redis PEL is the sole authoritative source of in-flight ownership; no "in_flight" field is kept here.
 type redisMessageMeta struct {
 	Attempts        int    `json:"attempts"`
 	LastError       string `json:"last_error,omitempty"`
 	SendAtMs        int64  `json:"send_at_ms,omitempty"`
 	PayloadBytes    int64  `json:"payload_bytes"`
-	Bucket          string `json:"bucket"`                // "stream" | "scheduled" | "dlq"
-	ByteBucket      string `json:"byte_bucket,omitempty"` // bucket currently holding PayloadBytes in {tag}:bytes
+	Bucket          string `json:"bucket"` // "stream" | "scheduled" | "dlq"
 	StreamID        string `json:"stream_id,omitempty"`
 	DLQID           string `json:"dlq_id,omitempty"`
 	ParkedReason    string `json:"parked_reason,omitempty"` // "" | "retry_full" | "dlq_full"
@@ -248,10 +247,7 @@ local function move_bytes(bytes_key, from_bucket, to_bucket, delta)
 	incr_bytes(bytes_key, to_bucket, delta)
 end
 
-local function meta_byte_bucket(m, fallback)
-	if type(m['byte_bucket']) == 'string' and m['byte_bucket'] ~= '' then
-		return m['byte_bucket']
-	end
+local function meta_bucket(m, fallback)
 	if type(m['bucket']) == 'string' and m['bucket'] ~= '' then
 		return m['bucket']
 	end
@@ -307,7 +303,6 @@ local sid = redis.call('XADD', KEYS[1], '*', 'id', msgID)
 local m = cjson.decode(metaJSON)
 m['stream_id'] = sid
 m['bucket'] = 'stream'
-m['byte_bucket'] = 'stream'
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 incr_bytes(KEYS[4], 'stream', payloadBytes)
 return 1
@@ -339,13 +334,14 @@ if get_bytes(KEYS[4], 'scheduled') + payloadBytes > maxSchedBytes then
 	return 0
 end
 
+-- Write largest value first, establish authoritative delayed membership before meta, then account bytes.
 redis.call('HSET', KEYS[2], msgID, contentJSON)
+redis.call('ZADD', KEYS[1], dueMs, msgID)
 local m = cjson.decode(metaJSON)
 m['bucket'] = 'scheduled'
-m['byte_bucket'] = 'scheduled'
+m['send_at_ms'] = dueMs
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 incr_bytes(KEYS[4], 'scheduled', payloadBytes)
-redis.call('ZADD', KEYS[1], dueMs, msgID)
 return 1
 `)
 
@@ -392,19 +388,16 @@ for _, id in ipairs(ids) do
 		if curStreamBytes + b > maxStreamBytes then
 			break
 		end
-		local fromBytes = meta_byte_bucket(m, 'scheduled')
+		local fromBucket = meta_bucket(m, 'scheduled')
 		local sid = redis.call('XADD', KEYS[1], '*', 'id', id)
 		redis.call('ZREM', KEYS[2], id)
 		m['bucket'] = 'stream'
-		m['byte_bucket'] = fromBytes
 		m['stream_id'] = sid
 		m['dlq_id'] = ''
 		m['parked_reason'] = ''
 		m['parked_at_ms'] = 0
 		redis.call('HSET', KEYS[3], id, cjson.encode(m))
-		move_bytes(KEYS[4], fromBytes, 'stream', b)
-		m['byte_bucket'] = 'stream'
-		redis.call('HSET', KEYS[3], id, cjson.encode(m))
+		move_bytes(KEYS[4], fromBucket, 'stream', b)
 		curStreamBytes = curStreamBytes + b
 		promoted = promoted + 1
 		promotedBytes = promotedBytes + b
@@ -440,27 +433,29 @@ if msgID == '' then
 end
 
 local b = 0
-local byteBucket = 'stream'
+local bucket = 'stream'
 if msgID ~= '' then
 	local rawMeta = redis.call('HGET', KEYS[3], msgID)
 	if rawMeta then
 		local m = cjson.decode(rawMeta)
 		b = tonumber(m['payload_bytes']) or 0
-		byteBucket = meta_byte_bucket(m, 'stream')
+		bucket = meta_bucket(m, 'stream')
 	end
 end
 
 redis.call('XACK', KEYS[1], group, sid)
 redis.call('XDEL', KEYS[1], sid)
 if msgID ~= '' then
+	-- Delete payload BEFORE meta so interrupted deletion can never be mistaken for an active message.
 	redis.call('HDEL', KEYS[2], msgID)
 	redis.call('HDEL', KEYS[3], msgID)
-	decr_bytes(KEYS[4], byteBucket, b)
+	decr_bytes(KEYS[4], bucket, b)
 end
 return 1
 `)
 
-// 5. cancelScheduledScript — cancels a message strictly in the scheduled bucket
+// 5. cancelScheduledScript — cancels a message strictly in the scheduled bucket.
+// Deletes payload FIRST so an interrupted cancellation is never resurrected as an incomplete scheduled enqueue.
 // KEYS: [delayed, payloads, meta, bytes]
 // ARGV: [msgID]
 // Returns: 1 cancelled, 0 not found, -1 not in scheduled bucket
@@ -479,11 +474,11 @@ if m['bucket'] ~= 'scheduled' then
 end
 
 local b = tonumber(m['payload_bytes']) or 0
-local byteBucket = meta_byte_bucket(m, 'scheduled')
-redis.call('ZREM', KEYS[1], msgID)
+-- Delete payload FIRST (memory-freeing): any partial cancel lacks payload and reconciles as deletion, never resurrection.
 redis.call('HDEL', KEYS[2], msgID)
+redis.call('ZREM', KEYS[1], msgID)
 redis.call('HDEL', KEYS[3], msgID)
-decr_bytes(KEYS[4], byteBucket, b)
+decr_bytes(KEYS[4], 'scheduled', b)
 return 1
 `)
 
@@ -517,7 +512,7 @@ if not rawMeta then
 end
 local m = cjson.decode(rawMeta)
 local b = tonumber(m['payload_bytes']) or 0
-local fromBytes = meta_byte_bucket(m, 'stream')
+local fromBucket = meta_bucket(m, 'stream')
 
 local curCount = redis.call('ZCARD', KEYS[2])
 local curSchedBytes = get_bytes(KEYS[4], 'scheduled')
@@ -537,16 +532,13 @@ m['attempts'] = newAttempts
 m['last_error'] = lastErr
 m['send_at_ms'] = nextRetryMs
 m['bucket'] = 'scheduled'
-m['byte_bucket'] = fromBytes
 m['stream_id'] = ''
 m['dlq_id'] = ''
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
-move_bytes(KEYS[4], fromBytes, 'scheduled', b)
-m['byte_bucket'] = 'scheduled'
-redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
+move_bytes(KEYS[4], fromBucket, 'scheduled', b)
 return 1
 `)
 
@@ -580,7 +572,7 @@ if not rawMeta then
 end
 local m = cjson.decode(rawMeta)
 local b = tonumber(m['payload_bytes']) or 0
-local fromBytes = meta_byte_bucket(m, 'stream')
+local fromBucket = meta_bucket(m, 'stream')
 
 local curDLQCount = redis.call('XLEN', KEYS[2])
 local curDLQBytes = get_bytes(KEYS[4], 'dlq')
@@ -600,16 +592,13 @@ redis.call('XDEL', KEYS[1], sid)
 m['attempts'] = newAttempts
 m['last_error'] = lastErr
 m['bucket'] = 'dlq'
-m['byte_bucket'] = fromBytes
 m['stream_id'] = ''
 m['dlq_id'] = did
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
-move_bytes(KEYS[4], fromBytes, 'dlq', b)
-m['byte_bucket'] = 'dlq'
-redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
+move_bytes(KEYS[4], fromBucket, 'dlq', b)
 return 1
 `)
 
@@ -659,7 +648,7 @@ if not rawMeta then
 end
 local m = cjson.decode(rawMeta)
 local b = tonumber(m['payload_bytes']) or 0
-local fromBytes = meta_byte_bucket(m, 'dlq')
+local fromBucket = meta_bucket(m, 'dlq')
 
 if redis.call('XLEN', KEYS[2]) >= readyCap or (get_bytes(KEYS[4], 'stream') + b > maxStreamBytes) then
 	return -2
@@ -671,16 +660,13 @@ m['attempts'] = 0
 m['last_error'] = ''
 m['send_at_ms'] = 0
 m['bucket'] = 'stream'
-m['byte_bucket'] = fromBytes
 m['stream_id'] = sid
 m['dlq_id'] = ''
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
-move_bytes(KEYS[4], fromBytes, 'stream', b)
-m['byte_bucket'] = 'stream'
-redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
+move_bytes(KEYS[4], fromBucket, 'stream', b)
 return 1
 `)
 
@@ -699,13 +685,13 @@ if msgID == nil then
 end
 
 local b = 0
-local byteBucket = 'dlq'
+local bucket = 'dlq'
 if msgID ~= '' then
 	local rawMeta = redis.call('HGET', KEYS[3], msgID)
 	if rawMeta then
 		local m = cjson.decode(rawMeta)
 		b = tonumber(m['payload_bytes']) or 0
-		byteBucket = meta_byte_bucket(m, 'dlq')
+		bucket = meta_bucket(m, 'dlq')
 	end
 end
 
@@ -713,21 +699,22 @@ redis.call('XDEL', KEYS[1], did)
 if msgID ~= '' then
 	redis.call('HDEL', KEYS[2], msgID)
 	redis.call('HDEL', KEYS[3], msgID)
-	decr_bytes(KEYS[4], byteBucket, b)
+	decr_bytes(KEYS[4], bucket, b)
 end
 return 1
 `)
 
-// 11. reconcileEntryScript — atomic per-message O(1) state, membership, pointer, and byte-delta reconciliation.
+// 11. reconcileEntryScript — atomic per-message O(1) queue membership, pointer, and metadata reconciliation.
 // Accepts Go-discovered live stream/DLQ ID hints (ARGV[5], ARGV[6]) and re-verifies EVERY reference
-// atomically inside Lua so partial DLQ, replay, retry, promote, and enqueue mutations are repaired
-// without silent message loss and without racing concurrent producers or workers.
+// atomically inside Lua. NEVER applies non-idempotent byte deltas directly; aggregate byte accounting
+// is reconciled atomically from ground-truth {tag}:meta via reconcileBytesScript (#12).
 // KEYS: [stream, delayed, dlq, payloads, meta, bytes]
 // ARGV: [group, msgID, minOrphanAgeMs, nowMs, hintStreamID, hintDLQID]
 // Returns: action string ("ok" | "orphan_payload_deleted" | "orphan_meta_deleted" | "orphan_stream_deleted" |
-//          "orphan_delayed_deleted" | "orphan_dlq_deleted" | "partial_enqueue_repaired" | "partial_retry_repaired" |
-//          "partial_promote_repaired" | "partial_dlq_repaired" | "partial_replay_repaired" |
-//          "missing_payload_repaired" | "bucket_repaired" | "pointer_repaired")
+//          "orphan_delayed_deleted" | "orphan_dlq_deleted" | "partial_enqueue_repaired" |
+//          "partial_scheduled_enqueue_repaired" | "partial_retry_repaired" | "partial_promote_repaired" |
+//          "partial_dlq_repaired" | "partial_replay_repaired" | "missing_payload_repaired" |
+//          "bucket_repaired" | "pointer_repaired")
 var reconcileEntryScript = redis.NewScript(luaHelpers + `
 local err = check_type(KEYS[1], 'stream') or check_type(KEYS[2], 'zset') or check_type(KEYS[3], 'stream')
 	or check_type(KEYS[4], 'hash') or check_type(KEYS[5], 'hash') or check_type(KEYS[6], 'hash')
@@ -750,7 +737,8 @@ if hintDid ~= '' and stream_entry_msg_id(KEYS[3], hintDid) == msgID then
 	validHintDid = hintDid
 end
 
-local inDelayed = (redis.call('ZSCORE', KEYS[2], msgID) ~= false)
+local delayedScore = redis.call('ZSCORE', KEYS[2], msgID)
+local inDelayed = (delayedScore ~= false)
 local hasPayload = (redis.call('HEXISTS', KEYS[4], msgID) == 1)
 local rawMeta = redis.call('HGET', KEYS[5], msgID)
 
@@ -773,26 +761,21 @@ if not rawMeta then
 					redis.call('XDEL', KEYS[3], validHintDid)
 				end
 				m['bucket'] = 'stream'
-				m['byte_bucket'] = 'stream'
 				m['stream_id'] = validHintSid
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
-				incr_bytes(KEYS[6], 'stream', b)
 				return 'partial_enqueue_repaired'
 			elseif inDelayed then
 				if inDLQ then
 					redis.call('XDEL', KEYS[3], validHintDid)
 				end
 				m['bucket'] = 'scheduled'
-				m['byte_bucket'] = 'scheduled'
+				m['send_at_ms'] = tonumber(delayedScore) or nowMs
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
-				incr_bytes(KEYS[6], 'scheduled', b)
 				return 'partial_enqueue_repaired'
 			else
 				m['bucket'] = 'dlq'
-				m['byte_bucket'] = 'dlq'
 				m['dlq_id'] = validHintDid
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
-				incr_bytes(KEYS[6], 'dlq', b)
 				return 'partial_dlq_repaired'
 			end
 		end
@@ -822,9 +805,7 @@ if not rawMeta then
 end
 
 local m = cjson.decode(rawMeta)
-local b = tonumber(m['payload_bytes']) or 0
 local oldBucket = type(m['bucket']) == 'string' and m['bucket'] or ''
-local byteBucket = meta_byte_bucket(m, oldBucket)
 local metaSid = type(m['stream_id']) == 'string' and m['stream_id'] or ''
 local metaDid = type(m['dlq_id']) == 'string' and m['dlq_id'] or ''
 
@@ -889,7 +870,6 @@ if not hasPayload and (inStream or inDelayed or inDLQ) then
 		redis.call('XDEL', KEYS[3], liveDid)
 	end
 	redis.call('HDEL', KEYS[5], msgID)
-	decr_bytes(KEYS[6], byteBucket, b)
 	return 'missing_payload_repaired'
 end
 
@@ -901,12 +881,10 @@ if inStream and inDLQ then
 		if inDelayed then
 			redis.call('ZREM', KEYS[2], msgID)
 		end
-		move_bytes(KEYS[6], byteBucket, 'stream', b)
 		m['attempts'] = 0
 		m['last_error'] = ''
 		m['send_at_ms'] = 0
 		m['bucket'] = 'stream'
-		m['byte_bucket'] = 'stream'
 		m['stream_id'] = liveSid
 		m['dlq_id'] = ''
 		m['parked_reason'] = ''
@@ -923,9 +901,7 @@ if inStream and inDLQ then
 		if inDelayed then
 			redis.call('ZREM', KEYS[2], msgID)
 		end
-		move_bytes(KEYS[6], byteBucket, 'dlq', b)
 		m['bucket'] = 'dlq'
-		m['byte_bucket'] = 'dlq'
 		m['stream_id'] = ''
 		m['dlq_id'] = liveDid
 		m['parked_reason'] = ''
@@ -937,13 +913,13 @@ if inStream and inDLQ then
 end
 
 -- Partial Retry or Promote transition: present in BOTH stream and delayed.
+-- Distinguish strictly via recorded source bucket (oldBucket), NOT inPEL, so a partial
+-- nackRetryScript after XACK and before XDEL (where inPEL==false) is NEVER misclassified as promote.
 if inStream and inDelayed then
-	if oldBucket == 'scheduled' or not inPEL then
+	if oldBucket == 'scheduled' then
 		-- promoteDueScript added stream entry but failed before ZREM delayed / HSET meta.
 		redis.call('ZREM', KEYS[2], msgID)
-		move_bytes(KEYS[6], byteBucket, 'stream', b)
 		m['bucket'] = 'stream'
-		m['byte_bucket'] = 'stream'
 		m['stream_id'] = liveSid
 		m['dlq_id'] = ''
 		m['parked_reason'] = ''
@@ -951,12 +927,13 @@ if inStream and inDelayed then
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_promote_repaired'
 	else
-		-- nackRetryScript added delayed entry but failed before XACK+XDEL stream / HSET meta.
-		redis.call('XACK', KEYS[1], group, liveSid)
+		-- nackRetryScript added delayed entry and failed before XACK, after XACK/before XDEL, or before HSET meta.
+		if inPEL then
+			redis.call('XACK', KEYS[1], group, liveSid)
+		end
 		redis.call('XDEL', KEYS[1], liveSid)
-		move_bytes(KEYS[6], byteBucket, 'scheduled', b)
 		m['bucket'] = 'scheduled'
-		m['byte_bucket'] = 'scheduled'
+		m['send_at_ms'] = tonumber(delayedScore) or tonumber(m['send_at_ms']) or nowMs
 		m['stream_id'] = ''
 		m['dlq_id'] = ''
 		m['parked_reason'] = ''
@@ -970,9 +947,7 @@ end
 -- Defensive: present in BOTH delayed and DLQ.
 if inDelayed and inDLQ then
 	redis.call('ZREM', KEYS[2], msgID)
-	move_bytes(KEYS[6], byteBucket, 'dlq', b)
 	m['bucket'] = 'dlq'
-	m['byte_bucket'] = 'dlq'
 	m['stream_id'] = ''
 	m['dlq_id'] = liveDid
 	m['parked_reason'] = ''
@@ -984,17 +959,29 @@ end
 
 -- Absent from ALL three queues (verified across both meta pointers and live stream/DLQ discovery).
 if not inStream and not inDelayed and not inDLQ then
+	-- Every intentional deletion (cancelScheduled, ackStream, purgeDLQ) deletes payload BEFORE meta.
+	-- Therefore a missing-payload orphan meta is always an interrupted deletion (never resurrect).
+	if not hasPayload then
+		redis.call('HDEL', KEYS[5], msgID)
+		return 'orphan_meta_deleted'
+	end
+	-- Conversely, intact payload + scheduled meta with valid send_at_ms proves an incomplete
+	-- scheduled enqueue (before ZADD completed), NEVER an intentional cancellation: reconstruct ZADD!
+	local sendAtMs = tonumber(m['send_at_ms']) or 0
+	if oldBucket == 'scheduled' and sendAtMs > 0 then
+		redis.call('ZADD', KEYS[2], sendAtMs, msgID)
+		return 'partial_scheduled_enqueue_repaired'
+	end
 	local createdAt = tonumber(m['created_at_ms']) or 0
 	if nowMs - createdAt >= minOrphanAgeMs then
 		redis.call('HDEL', KEYS[4], msgID)
 		redis.call('HDEL', KEYS[5], msgID)
-		decr_bytes(KEYS[6], byteBucket, b)
 		return 'orphan_meta_deleted'
 	end
 	return 'ok'
 end
 
--- Single-queue membership: reconcile bucket, pointer (stream_id/dlq_id), and byte_bucket drift.
+-- Single-queue membership: reconcile bucket and pointer (stream_id/dlq_id) drift.
 local actualBucket = oldBucket
 local wantSid = ''
 local wantDid = ''
@@ -1009,44 +996,101 @@ elseif inDLQ then
 end
 
 local bucketChanged = (actualBucket ~= oldBucket)
-local bytesChanged = (actualBucket ~= byteBucket)
 local ptrChanged = (metaSid ~= wantSid or metaDid ~= wantDid)
 
-if bucketChanged or bytesChanged or ptrChanged or deduped then
-	if bytesChanged then
-		move_bytes(KEYS[6], byteBucket, actualBucket, b)
-	end
+if bucketChanged or ptrChanged or deduped then
 	m['bucket'] = actualBucket
-	m['byte_bucket'] = actualBucket
 	m['stream_id'] = wantSid
 	m['dlq_id'] = wantDid
-	if actualBucket == 'dlq' and (bucketChanged or bytesChanged or metaDid ~= wantDid) then
+	if actualBucket == 'dlq' and (bucketChanged or metaDid ~= wantDid) then
 		m['parked_reason'] = ''
 		m['parked_dlq_reason'] = ''
 		m['parked_at_ms'] = 0
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_dlq_repaired'
 	end
-	if actualBucket == 'stream' and (oldBucket == 'dlq' or (byteBucket == 'dlq' and bytesChanged)) then
-		if oldBucket == 'dlq' then
-			m['attempts'] = 0
-			m['last_error'] = ''
-			m['send_at_ms'] = 0
-		end
+	if actualBucket == 'stream' and oldBucket == 'dlq' then
+		m['attempts'] = 0
+		m['last_error'] = ''
+		m['send_at_ms'] = 0
 		m['parked_reason'] = ''
 		m['parked_dlq_reason'] = ''
 		m['parked_at_ms'] = 0
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_replay_repaired'
 	end
+	if actualBucket == 'scheduled' and oldBucket == 'stream' then
+		m['send_at_ms'] = tonumber(delayedScore) or tonumber(m['send_at_ms']) or nowMs
+		m['parked_reason'] = ''
+		m['parked_dlq_reason'] = ''
+		m['parked_at_ms'] = 0
+		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
+		return 'partial_retry_repaired'
+	end
 	redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
-	if bucketChanged or bytesChanged then
+	if bucketChanged then
 		return 'bucket_repaired'
 	end
 	return 'pointer_repaired'
 end
 
 return 'ok'
+`)
+
+// 12. reconcileBytesScript — atomic, idempotent ground-truth byte accounting verification & repair.
+// Iterates {tag}:meta inside ONE atomic Lua invocation (deduplicating msgIDs against dict rehash)
+// so concurrent Enqueue/Ack/Nack/Promote/Replay/Purge cannot interleave, and updates {tag}:bytes
+// ONLY if stored totals diverge from exact per-bucket sums. Repeated runs are strictly idempotent.
+// KEYS: [meta, bytes]
+// Returns: 1 if {tag}:bytes was repaired, 0 if already exact.
+var reconcileBytesScript = redis.NewScript(luaHelpers + `
+local err = check_type(KEYS[1], 'hash') or check_type(KEYS[2], 'hash')
+if err then return err end
+
+local cursor = '0'
+local seen = {}
+local streamBytes = 0
+local schedBytes = 0
+local dlqBytes = 0
+
+repeat
+	local res = redis.call('HSCAN', KEYS[1], cursor, 'COUNT', 1000)
+	cursor = res[1]
+	local kvs = res[2]
+	for i = 1, #kvs, 2 do
+		local id = kvs[i]
+		if not seen[id] then
+			seen[id] = true
+			local ok, m = pcall(cjson.decode, kvs[i + 1])
+			if ok and type(m) == 'table' then
+				local pb = tonumber(m['payload_bytes']) or 0
+				local bucket = m['bucket']
+				if pb > 0 then
+					if bucket == 'stream' then
+						streamBytes = streamBytes + pb
+					elseif bucket == 'scheduled' then
+						schedBytes = schedBytes + pb
+					elseif bucket == 'dlq' then
+						dlqBytes = dlqBytes + pb
+					end
+				end
+			end
+		end
+	end
+until cursor == '0'
+
+local curStream = get_bytes(KEYS[2], 'stream')
+local curSched = get_bytes(KEYS[2], 'scheduled')
+local curDLQ = get_bytes(KEYS[2], 'dlq')
+
+if curStream ~= streamBytes or curSched ~= schedBytes or curDLQ ~= dlqBytes then
+	redis.call('HSET', KEYS[2],
+		'stream', tostring(streamBytes),
+		'scheduled', tostring(schedBytes),
+		'dlq', tostring(dlqBytes))
+	return 1
+end
+return 0
 `)
 
 // ── Constructors ──────────────────────────────────────────────────────────────
@@ -1508,11 +1552,9 @@ func (b *RedisBuffer) Enqueue(ctx context.Context, msg *Message) error {
 	}
 	if isScheduled {
 		meta.Bucket = "scheduled"
-		meta.ByteBucket = "scheduled"
 		meta.SendAtMs = msg.SendAt.UTC().UnixMilli()
 	} else {
 		meta.Bucket = "stream"
-		meta.ByteBucket = "stream"
 	}
 
 	metaBytes, err := json.Marshal(&meta)
@@ -2340,6 +2382,19 @@ func (b *RedisBuffer) Reconcile(ctx context.Context) (map[string]int, error) {
 			}
 		}
 	}
+
+	// 7. Atomically verify and idempotently repair aggregate {tag}:bytes from ground-truth {tag}:meta.
+	bytesRepaired, bErr := reconcileBytesScript.Run(ctx, b.client,
+		[]string{b.keys.meta, b.keys.bytes},
+	).Int64()
+	if bErr != nil {
+		return counts, fmt.Errorf("reconcile bytes %s: %w", b.keys.bytes, bErr)
+	}
+	if bytesRepaired == 1 {
+		counts["bytes_reconciled"]++
+		metrics.RedisReconciledTotal.WithLabelValues("bytes_reconciled").Inc()
+		log.Printf("[WARN] Redis reconciler repaired aggregate byte counters for %s", b.keys.bytes)
+	}
 	return counts, nil
 }
 
@@ -2394,6 +2449,9 @@ func (b *RedisBuffer) maintenanceLoop() {
 			b.runParkedAndPendingReattempts()
 
 		case <-claimTicker.C:
+			// Renew active leases BEFORE running XAUTOCLAIM so a local GC pause can never cause
+			// this consumer to self-claim its own active entry and increment Redis delivery_count.
+			b.runLeaseHeartbeats()
 			// Complete any pending local Ack/Nack transitions before scanning PEL for claims.
 			b.runParkedAndPendingReattempts()
 			claimCursor = b.runAutoClaimCycle(claimCursor)
