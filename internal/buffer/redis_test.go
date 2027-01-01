@@ -5318,8 +5318,9 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 }
 
 // TestParseNonNegCoordinationField_StrictValidation is a unit test (no Redis required) proving
-// Go strictly validates non-negative base-10 integer coordination fields and fails closed on
-// empty, negative, float, whitespace, signed, hex, overflow, or non-string values.
+// Go strictly validates non-negative base-10 integer coordination fields within [0, 2^53 - 1]
+// (exact IEEE-754 integer parity with Redis Lua 5.1) and fails closed on empty, negative, float,
+// whitespace, signed, hex, >= 2^53, overflow, or non-string values.
 func TestParseNonNegCoordinationField_StrictValidation(t *testing.T) {
 	valid := []struct {
 		raw  any
@@ -5330,6 +5331,8 @@ func TestParseNonNegCoordinationField_StrictValidation(t *testing.T) {
 		{"1", 1},
 		{"42", 42},
 		{[]byte("9001"), 9001},
+		{"9007199254740990", maxSafeCoordInt - 1}, // 2^53 - 2
+		{"9007199254740991", maxSafeCoordInt},     // 2^53 - 1 (exact IEEE-754 safe ceiling)
 	}
 	for _, tc := range valid {
 		got, err := parseNonNegCoordinationField("recon_del_dirty", tc.raw)
@@ -5349,16 +5352,53 @@ func TestParseNonNegCoordinationField_StrictValidation(t *testing.T) {
 		"1.5",
 		"1e2",
 		"0x10",
+		"9007199254740992", // 2^53 (Lua float64 loses +1 exactness here)
+		"9007199254740993", // 2^53 + 1 (collides with 2^53 in Lua float64)
+		"9223372036854775807",
+		"9223372036854775808",
 		"99999999999999999999999999999",
 		struct{}{},
 	}
 	for _, raw := range invalid {
 		got, err := parseNonNegCoordinationField("recon_del_dirty", raw)
 		if err == nil {
-			t.Fatalf("expected error for malformed coordination value %#v, got (%d, nil)", raw, got)
+			t.Fatalf("expected error for malformed/out-of-range coordination value %#v, got (%d, nil)", raw, got)
 		}
 		if !strings.Contains(err.Error(), "corrupt coordination field") {
 			t.Fatalf("expected descriptive error for %#v, got %v", raw, err)
+		}
+	}
+
+	// Verify reconGenInt accepts legacy JSON numbers and lossless decimal strings up to 2^53 - 1,
+	// and rejects >= 2^53 or malformed values.
+	for _, tc := range []struct {
+		jsonIn string
+		want   reconGenInt
+	}{
+		{`{"rg":0}`, 0},
+		{`{"rg":42}`, 42},
+		{`{"rg":"9007199254740991"}`, reconGenInt(maxSafeCoordInt)},
+		{`{"rg":9007199254740991}`, reconGenInt(maxSafeCoordInt)},
+		{`{"rg":null}`, 0},
+	} {
+		var m redisMessageMeta
+		if err := json.Unmarshal([]byte(tc.jsonIn), &m); err != nil {
+			t.Fatalf("Unmarshal %s failed: %v", tc.jsonIn, err)
+		}
+		if m.ReconGen != tc.want {
+			t.Fatalf("Unmarshal %s: got=%d want=%d", tc.jsonIn, m.ReconGen, tc.want)
+		}
+	}
+	for _, badJSON := range []string{
+		`{"rg":"9007199254740992"}`,
+		`{"rg":9007199254740992}`,
+		`{"rg":"9007199254740993"}`,
+		`{"rg":"-1"}`,
+		`{"rg":"invalid"}`,
+	} {
+		var m redisMessageMeta
+		if err := json.Unmarshal([]byte(badJSON), &m); err == nil {
+			t.Fatalf("expected Unmarshal %s to fail closed, got rg=%d", badJSON, m.ReconGen)
 		}
 	}
 }
@@ -5577,6 +5617,438 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 		}
 		if val, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); val != "-1" {
 			t.Fatalf("Ack altered corrupted recon_del_dirty: got=%q want=\"-1\"", val)
+		}
+	})
+
+	// 5. Rev 10 Finding 1: Shared IEEE-754 2^53 - 1 (9007199254740991) precision ceiling in Go & Lua,
+	//    lossless decimal serialization at 2^53 - 1, and fail-closed pre-increment overflow checks.
+	t.Run("ieee754_2pow53_precision_boundary_and_increment_overflow", func(t *testing.T) {
+		const (
+			safeMaxMinus1 = "9007199254740990" // 2^53 - 2
+			safeMaxStr    = "9007199254740991" // 2^53 - 1
+			pow53Str      = "9007199254740992" // 2^53
+			pow53Plus1Str = "9007199254740993" // 2^53 + 1
+		)
+
+		// 5A. Both Go and Lua MUST reject 2^53 (9007199254740992) and 2^53+1 (9007199254740993)
+		//     identically across recon_del_dirty, recon_del_clear_epoch, and recon_gen.
+		for _, field := range []string{"recon_del_dirty", "recon_del_clear_epoch", "recon_gen"} {
+			for _, badVal := range []string{pow53Str, pow53Plus1Str, "9223372036854775807"} {
+				t.Run("reject_"+field+"_"+badVal, func(t *testing.T) {
+					b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_p53"), RedisBufferOptions{
+						ClaimMinIdle:    5 * time.Second,
+						PromoteInterval: 10 * time.Minute,
+					})
+					if err := b.Enqueue(ctx, sampleTestMsg("m_p53_rej", 200)); err != nil {
+						t.Fatalf("Enqueue: %v", err)
+					}
+					_ = b.client.HSet(ctx, b.keys.bytes, "stream", "65432", field, badVal).Err()
+
+					if _, err := b.Reconcile(ctx); err == nil || !strings.Contains(err.Error(), "corrupt coordination field") {
+						t.Fatalf("Reconcile() must reject %s=%s, got err=%v", field, badVal, err)
+					}
+					if _, err := b.reconcileBytes(ctx, true); err == nil || !strings.Contains(err.Error(), "corrupt coordination field") {
+						t.Fatalf("reconcileBytes() Lua start must reject %s=%s, got err=%v", field, badVal, err)
+					}
+					if got, err := b.client.HGet(ctx, b.keys.bytes, field).Result(); err != nil || got != badVal {
+						t.Fatalf("corrupt %s=%s was altered to %q (err=%v)", field, badVal, got, err)
+					}
+					if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 65432 {
+						t.Fatalf("expected stream bytes untouched (65432), got %d", gotB)
+					}
+				})
+			}
+		}
+
+		// Direct Lua ARGV boundary: 2^53 / 2^53+1 passed as CAS clearDirty/clearEpoch MUST fail closed.
+		t.Run("reject_lua_argv_2pow53", func(t *testing.T) {
+			b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_p53_arg"), RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+			for _, badArg := range []string{pow53Str, pow53Plus1Str} {
+				if _, err := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					"start", b.consumerName, int64(15000), badArg, "0",
+				).Int64Slice(); err == nil || !strings.Contains(err.Error(), "corrupt coordination arg") {
+					t.Fatalf("expected Lua start to reject clearDirty=%s, got err=%v", badArg, err)
+				}
+				if _, err := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					"start", b.consumerName, int64(15000), "0", badArg,
+				).Int64Slice(); err == nil || !strings.Contains(err.Error(), "corrupt coordination arg") {
+					t.Fatalf("expected Lua start to reject clearEpoch=%s, got err=%v", badArg, err)
+				}
+			}
+		})
+
+		// 5B. Exact valid boundary transition: 2^53 - 2 -> 2^53 - 1 formats losslessly (NO scientific notation!)
+		//     in recon_gen, recon_completed_gen, recon_del_clear_epoch, AND meta.rg!
+		t.Run("valid_2pow53_minus_2_to_minus_1_lossless_roundtrip", func(t *testing.T) {
+			b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_p53_ok"), RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+			msg := sampleTestMsg("m_p53_exact", 280)
+			if err := b.Enqueue(ctx, msg); err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			rawBefore, err := b.client.HGet(ctx, b.keys.meta, msg.ID).Result()
+			if err != nil {
+				t.Fatalf("HGet meta before: %v", err)
+			}
+			var mBefore redisMessageMeta
+			if err := json.Unmarshal([]byte(rawBefore), &mBefore); err != nil {
+				t.Fatalf("Unmarshal meta before: %v", err)
+			}
+			wantBytes := mBefore.PayloadBytes
+			_ = b.client.HSet(ctx, b.keys.bytes,
+				"stream", "99999",
+				"recon_gen", safeMaxMinus1,
+				"recon_del_dirty", "1",
+				"recon_del_clear_epoch", safeMaxMinus1,
+			).Err()
+
+			if _, err := b.Reconcile(ctx); err != nil {
+				t.Fatalf("Reconcile at 2^53 - 2 -> 2^53 - 1 failed: %v", err)
+			}
+			for _, field := range []string{"recon_gen", "recon_completed_gen", "recon_del_clear_epoch"} {
+				got, err := b.client.HGet(ctx, b.keys.bytes, field).Result()
+				if err != nil || got != safeMaxStr {
+					t.Fatalf("field %s expected exact decimal %q (no scientific notation), got %q (err=%v)",
+						field, safeMaxStr, got, err)
+				}
+			}
+			if dirty, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); dirty != "0" {
+				t.Fatalf("expected recon_del_dirty=\"0\", got %q", dirty)
+			}
+			rawMeta, err := b.client.HGet(ctx, b.keys.meta, msg.ID).Result()
+			if err != nil || !strings.Contains(rawMeta, safeMaxStr) {
+				t.Fatalf("expected raw meta JSON to preserve exact decimal rg=%s, got %s (err=%v)", safeMaxStr, rawMeta, err)
+			}
+			var mAfter redisMessageMeta
+			if err := json.Unmarshal([]byte(rawMeta), &mAfter); err != nil {
+				t.Fatalf("Unmarshal meta after: %v", err)
+			}
+			if mAfter.ReconGen != reconGenInt(maxSafeCoordInt) {
+				t.Fatalf("expected meta.ReconGen=%d, got %d", maxSafeCoordInt, mAfter.ReconGen)
+			}
+			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != wantBytes {
+				t.Fatalf("expected stream bytes=%d after 2^53-1 sweep, got %d", wantBytes, gotB)
+			}
+		})
+
+		// 5C. Pre-increment overflow fail-closed at exact 2^53 - 1 across start, epoch clear, Ack dirty++, and entry invalidation.
+		t.Run("pre_increment_overflow_at_2pow53_minus_1_fails_closed", func(t *testing.T) {
+			b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_p53_ovf"), RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+			msg := sampleTestMsg("m_p53_ovf", 240)
+			if err := b.Enqueue(ctx, msg); err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			got, err := b.Dequeue(ctx)
+			if err != nil {
+				t.Fatalf("Dequeue: %v", err)
+			}
+
+			// 1. recon_gen == 2^53 - 1: start() MUST fail closed with recon_gen overflow and preserve field.
+			_ = b.client.HSet(ctx, b.keys.bytes, "recon_gen", safeMaxStr, "recon_in_progress", "0").Err()
+			if _, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"start", b.consumerName, int64(15000), int64(-1), int64(-1),
+			).Int64Slice(); err == nil || !strings.Contains(err.Error(), "recon_gen overflow") {
+				t.Fatalf("expected recon_gen overflow on start at 2^53-1, got err=%v", err)
+			}
+			if v, _ := b.client.HGet(ctx, b.keys.bytes, "recon_gen").Result(); v != safeMaxStr {
+				t.Fatalf("recon_gen altered on overflow: got=%q want=%q", v, safeMaxStr)
+			}
+
+			// 2. recon_del_clear_epoch == 2^53 - 1 with dirty=1: matching CAS start MUST fail closed with epoch overflow
+			//    without clearing recon_del_dirty!
+			_ = b.client.HSet(ctx, b.keys.bytes,
+				"recon_gen", "5",
+				"recon_in_progress", "0",
+				"recon_del_dirty", "1",
+				"recon_del_clear_epoch", safeMaxStr,
+			).Err()
+			if _, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"start", b.consumerName, int64(15000), int64(1), maxSafeCoordInt,
+			).Int64Slice(); err == nil || !strings.Contains(err.Error(), "recon_del_clear_epoch overflow") {
+				t.Fatalf("expected recon_del_clear_epoch overflow at 2^53-1, got err=%v", err)
+			}
+			if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); d != "1" {
+				t.Fatalf("epoch overflow cleared recon_del_dirty: got=%q want=\"1\"", d)
+			}
+			if ep, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_clear_epoch").Result(); ep != safeMaxStr {
+				t.Fatalf("epoch overflow altered recon_del_clear_epoch: got=%q want=%q", ep, safeMaxStr)
+			}
+
+			// 3. recon_del_dirty == 2^53 - 1: Ack() MUST fail closed BEFORE deleting payload/meta or incrementing dirty!
+			_ = b.client.HSet(ctx, b.keys.bytes,
+				"recon_gen", "5",
+				"recon_in_progress", "0",
+				"recon_del_dirty", safeMaxStr,
+				"recon_del_clear_epoch", "0",
+			).Err()
+			if err := b.Ack(ctx, got.ReceiptID()); err == nil || !strings.Contains(err.Error(), "recon_del_dirty overflow") {
+				t.Fatalf("expected Ack to fail closed with recon_del_dirty overflow at 2^53-1, got err=%v", err)
+			}
+			if ex, _ := b.client.HExists(ctx, b.keys.payloads, msg.ID).Result(); !ex {
+				t.Fatalf("Ack deleted payload despite recon_del_dirty overflow!")
+			}
+			if ex, _ := b.client.HExists(ctx, b.keys.meta, msg.ID).Result(); !ex {
+				t.Fatalf("Ack deleted meta despite recon_del_dirty overflow!")
+			}
+			if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); d != safeMaxStr {
+				t.Fatalf("Ack altered recon_del_dirty on overflow: got=%q want=%q", d, safeMaxStr)
+			}
+
+			// 4. Active sweep at valid recon_gen == 2^53 - 1: healthy reconcileEntryScript returns "ok",
+			//    while an entry needing invalidation (partial enqueue missing meta) fails closed BEFORE writing meta!
+			_ = b.client.HSet(ctx, b.keys.bytes,
+				"recon_in_progress", "1",
+				"recon_gen", safeMaxStr,
+				"recon_owner", b.consumerName,
+				"recon_del_dirty", "0",
+			).Err()
+			actOK, err := reconcileEntryScript.Run(ctx, b.client,
+				[]string{b.keys.stream, b.keys.delayed, b.keys.dlq, b.keys.payloads, b.keys.meta, b.keys.bytes},
+				b.group, msg.ID, int64(10000), time.Now().UTC().UnixMilli(), got.AckToken, "",
+			).Text()
+			if err != nil || actOK != "ok" {
+				t.Fatalf("expected healthy reconcileEntry during gen=2^53-1 to return ok, got %q err=%v", actOK, err)
+			}
+			// Inject partial enqueue (payload + stream, no meta) -> must fail with recon_gen overflow BEFORE HSET meta!
+			rawP, _ := json.Marshal(&redisContentPayload{ID: "m_p53_partial", From: "a@b.com", To: []string{"c@d.com"}, Subject: "S", Text: "T"})
+			_ = b.client.HSet(ctx, b.keys.payloads, "m_p53_partial", string(rawP)).Err()
+			partSID, err := b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.stream, Values: map[string]any{"id": "m_p53_partial"}}).Result()
+			if err != nil {
+				t.Fatalf("XAdd partial: %v", err)
+			}
+			if _, err := reconcileEntryScript.Run(ctx, b.client,
+				[]string{b.keys.stream, b.keys.delayed, b.keys.dlq, b.keys.payloads, b.keys.meta, b.keys.bytes},
+				b.group, "m_p53_partial", int64(10000), time.Now().UTC().UnixMilli(), partSID, "",
+			).Text(); err == nil || !strings.Contains(err.Error(), "recon_gen overflow") {
+				t.Fatalf("expected reconcileEntry partial repair at activeGen=2^53-1 to fail with recon_gen overflow, got err=%v", err)
+			}
+			if ex, _ := b.client.HExists(ctx, b.keys.meta, "m_p53_partial").Result(); ex {
+				t.Fatalf("reconcileEntry wrote meta despite recon_gen overflow!")
+			}
+		})
+	})
+
+	// 6. Rev 10 Finding 2: Corrupt recon_gen (or recon_in_progress) during an active sweep MUST fail closed
+	//    BEFORE any mutation across ALL write-barrier Lua scripts: ready Enqueue, scheduled Enqueue, Ack,
+	//    CancelScheduled, Nack-retry, Nack-DLQ, promoteDue, ReplayDLQ, PurgeDLQ, reconcileEntry, and abort.
+	t.Run("corrupt_recon_gen_during_active_sweep_fails_closed_all_mutations", func(t *testing.T) {
+		corruptActiveCases := []struct {
+			name   string
+			inProg string
+			gen    string
+		}{
+			{"active_gen_invalid", "1", "invalid"},
+			{"active_gen_zero", "1", "0"},
+			{"active_gen_2pow53", "1", "9007199254740992"},
+			{"in_progress_corrupt", "corrupt", "5"},
+		}
+
+		for _, tc := range corruptActiveCases {
+			t.Run(tc.name, func(t *testing.T) {
+				b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_wb_"+tc.name), RedisBufferOptions{
+					MaxAttempts:     3,
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				})
+
+				// Seed healthy fixture items BEFORE corrupting active sweep state:
+				// 1. In-flight stream item (for Ack, Nack-retry, Nack-DLQ)
+				mInFlight := sampleTestMsg("wb_inflight", 240)
+				if err := b.Enqueue(ctx, mInFlight); err != nil {
+					t.Fatalf("Enqueue mInFlight: %v", err)
+				}
+				gotInFlight, err := b.Dequeue(ctx)
+				if err != nil {
+					t.Fatalf("Dequeue mInFlight: %v", err)
+				}
+
+				// 2. Due scheduled item (for CancelScheduled & promoteDue)
+				mSched := sampleTestMsg("wb_sched", 220)
+				mSched.SendAt = time.Now().UTC().Add(100 * time.Millisecond)
+				if err := b.Enqueue(ctx, mSched); err != nil {
+					t.Fatalf("Enqueue mSched: %v", err)
+				}
+				time.Sleep(130 * time.Millisecond) // now due for promoteDueScript
+
+				// 3. DLQ item (for ReplayDLQ & PurgeDLQEntry)
+				mDLQ := sampleTestMsg("wb_dlq", 230)
+				if err := b.Enqueue(ctx, mDLQ); err != nil {
+					t.Fatalf("Enqueue mDLQ: %v", err)
+				}
+				gotDLQ, err := b.Dequeue(ctx)
+				if err != nil {
+					t.Fatalf("Dequeue mDLQ: %v", err)
+				}
+				if err := b.Nack(ctx, gotDLQ.ReceiptID(), MarkPermanent(errors.New("550 perm"))); !IsPermanent(err) {
+					t.Fatalf("Nack perm mDLQ: %v", err)
+				}
+				dlqList, err := b.ListDLQ(ctx, 10)
+				if err != nil || len(dlqList) != 1 {
+					t.Fatalf("ListDLQ: %+v err=%v", dlqList, err)
+				}
+				dlqStreamID := dlqList[0].DLQStreamID
+
+				// 4. Partial ready enqueue (payload + stream, missing meta) for reconcileEntryScript repair test
+				rawPart, _ := json.Marshal(&redisContentPayload{ID: "wb_partial", From: "a@b.com", To: []string{"c@d.com"}, Subject: "S", Text: "partial"})
+				_ = b.client.HSet(ctx, b.keys.payloads, "wb_partial", string(rawPart)).Err()
+				partSID, err := b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.stream, Values: map[string]any{"id": "wb_partial"}}).Result()
+				if err != nil {
+					t.Fatalf("XAdd wb_partial: %v", err)
+				}
+
+				streamLenBefore, _ := b.client.XLen(ctx, b.keys.stream).Result()
+				delayedCardBefore, _ := b.client.ZCard(ctx, b.keys.delayed).Result()
+				dlqLenBefore, _ := b.client.XLen(ctx, b.keys.dlq).Result()
+
+				// Start an active sweep, then inject the corrupt coordination state!
+				startRes, err := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					"start", b.consumerName, int64(15000),
+				).Int64Slice()
+				if err != nil || len(startRes) < 2 || startRes[0] != 1 {
+					t.Fatalf("start sweep: res=%v err=%v", startRes, err)
+				}
+				activeGen := startRes[1]
+				_ = b.client.HSet(ctx, b.keys.bytes,
+					"recon_in_progress", tc.inProg,
+					"recon_gen", tc.gen,
+					"recon_del_dirty", "0",
+				).Err()
+
+				assertCorruptErr := func(op string, err error) {
+					t.Helper()
+					if err == nil || !strings.Contains(err.Error(), "corrupt coordination field") {
+						t.Fatalf("%s must fail closed with corrupt coordination field error, got err=%v", op, err)
+					}
+				}
+
+				// 1. Ready Enqueue MUST fail closed BEFORE writing payload, stream entry, or meta.
+				assertCorruptErr("Ready Enqueue", b.Enqueue(ctx, sampleTestMsg("wb_new_ready", 180)))
+				if ex, _ := b.client.HExists(ctx, b.keys.payloads, "wb_new_ready").Result(); ex {
+					t.Fatalf("Ready Enqueue wrote payload despite corrupt active sweep!")
+				}
+				if ex, _ := b.client.HExists(ctx, b.keys.meta, "wb_new_ready").Result(); ex {
+					t.Fatalf("Ready Enqueue wrote meta despite corrupt active sweep!")
+				}
+
+				// 2. Scheduled Enqueue MUST fail closed BEFORE writing payload, delayed ZSET, or meta.
+				mNewSched := sampleTestMsg("wb_new_sched", 180)
+				mNewSched.SendAt = time.Now().UTC().Add(time.Hour)
+				assertCorruptErr("Scheduled Enqueue", b.Enqueue(ctx, mNewSched))
+				if ex, _ := b.client.HExists(ctx, b.keys.payloads, mNewSched.ID).Result(); ex {
+					t.Fatalf("Scheduled Enqueue wrote payload despite corrupt active sweep!")
+				}
+				if _, zErr := b.client.ZScore(ctx, b.keys.delayed, mNewSched.ID).Result(); !errors.Is(zErr, redis.Nil) {
+					t.Fatalf("Scheduled Enqueue added delayed member despite corrupt active sweep!")
+				}
+
+				// 3. Ack (stream deletion) MUST fail closed BEFORE arming recon_del_dirty or deleting payload/stream/meta.
+				assertCorruptErr("Ack(stream)", b.Ack(ctx, gotInFlight.ReceiptID()))
+				if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); d != "0" {
+					t.Fatalf("Ack(stream) mutated recon_del_dirty=%q despite failing closed!", d)
+				}
+				if ex, _ := b.client.HExists(ctx, b.keys.payloads, mInFlight.ID).Result(); !ex {
+					t.Fatalf("Ack(stream) deleted payload despite corrupt active sweep!")
+				}
+				if ex, _ := b.client.HExists(ctx, b.keys.meta, mInFlight.ID).Result(); !ex {
+					t.Fatalf("Ack(stream) deleted meta despite corrupt active sweep!")
+				}
+
+				// 4. CancelScheduled (Ack by scheduled msgID) MUST fail closed BEFORE arming dirty or deleting payload/delayed/meta.
+				assertCorruptErr("CancelScheduled", b.Ack(ctx, mSched.ID))
+				if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); d != "0" {
+					t.Fatalf("CancelScheduled mutated recon_del_dirty=%q despite failing closed!", d)
+				}
+				if ex, _ := b.client.HExists(ctx, b.keys.payloads, mSched.ID).Result(); !ex {
+					t.Fatalf("CancelScheduled deleted payload despite corrupt active sweep!")
+				}
+				if _, zErr := b.client.ZScore(ctx, b.keys.delayed, mSched.ID).Result(); zErr != nil {
+					t.Fatalf("CancelScheduled removed delayed member despite corrupt active sweep: %v", zErr)
+				}
+
+				// 5. Nack transient retry MUST fail closed BEFORE moving entry to delayed or mutating PEL.
+				assertCorruptErr("Nack(retry)", b.Nack(ctx, gotInFlight.ReceiptID(), errors.New("451 temp")))
+				if _, zErr := b.client.ZScore(ctx, b.keys.delayed, mInFlight.ID).Result(); !errors.Is(zErr, redis.Nil) {
+					t.Fatalf("Nack(retry) moved entry to delayed despite corrupt active sweep!")
+				}
+
+				// 6. Nack permanent DLQ MUST fail closed BEFORE adding to DLQ or mutating PEL.
+				assertCorruptErr("Nack(DLQ)", b.Nack(ctx, gotInFlight.ReceiptID(), MarkPermanent(errors.New("550 perm"))))
+				if dlqNow, _ := b.client.XLen(ctx, b.keys.dlq).Result(); dlqNow != dlqLenBefore {
+					t.Fatalf("Nack(DLQ) mutated DLQ length (%d -> %d) despite corrupt active sweep!", dlqLenBefore, dlqNow)
+				}
+
+				// 7. promoteDueScript MUST fail closed BEFORE moving due scheduled message to stream.
+				_, pErr := promoteDueScript.Run(ctx, b.client,
+					[]string{b.keys.stream, b.keys.delayed, b.keys.meta, b.keys.bytes},
+					time.Now().UTC().UnixMilli(), b.readyCapacity, b.maxStreamBytes, b.promoteBatchSize,
+				).Int64Slice()
+				assertCorruptErr("promoteDueScript", pErr)
+				if _, zErr := b.client.ZScore(ctx, b.keys.delayed, mSched.ID).Result(); zErr != nil {
+					t.Fatalf("promoteDueScript removed mSched from delayed despite corrupt active sweep!")
+				}
+
+				// 8. ReplayDLQ MUST fail closed BEFORE moving DLQ entry to stream.
+				assertCorruptErr("ReplayDLQ", b.ReplayDLQ(ctx, dlqStreamID))
+				if dlqNow, _ := b.client.XLen(ctx, b.keys.dlq).Result(); dlqNow != dlqLenBefore {
+					t.Fatalf("ReplayDLQ mutated DLQ despite corrupt active sweep!")
+				}
+
+				// 9. PurgeDLQEntry MUST fail closed BEFORE arming dirty or deleting DLQ/payload/meta.
+				assertCorruptErr("PurgeDLQEntry", b.PurgeDLQEntry(ctx, dlqStreamID))
+				if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); d != "0" {
+					t.Fatalf("PurgeDLQEntry mutated recon_del_dirty=%q despite failing closed!", d)
+				}
+				if ex, _ := b.client.HExists(ctx, b.keys.payloads, mDLQ.ID).Result(); !ex {
+					t.Fatalf("PurgeDLQEntry deleted payload despite corrupt active sweep!")
+				}
+
+				// 10. reconcileEntryScript repair MUST fail closed BEFORE writing meta or overwriting recon_gen.
+				_, rErr := reconcileEntryScript.Run(ctx, b.client,
+					[]string{b.keys.stream, b.keys.delayed, b.keys.dlq, b.keys.payloads, b.keys.meta, b.keys.bytes},
+					b.group, "wb_partial", int64(10000), time.Now().UTC().UnixMilli(), partSID, "",
+				).Text()
+				assertCorruptErr("reconcileEntryScript", rErr)
+				if ex, _ := b.client.HExists(ctx, b.keys.meta, "wb_partial").Result(); ex {
+					t.Fatalf("reconcileEntryScript wrote meta despite corrupt active sweep!")
+				}
+
+				// 11. reconcileBytesScript('abort') MUST fail closed without clearing corrupt state.
+				_, aErr := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					"abort", activeGen, b.consumerName,
+				).Int64()
+				assertCorruptErr("reconcileBytesScript(abort)", aErr)
+
+				// Global post-check: queue cardinalities and corrupted fields remain completely untouched!
+				if gotSL, _ := b.client.XLen(ctx, b.keys.stream).Result(); gotSL != streamLenBefore {
+					t.Fatalf("stream XLEN mutated during failed operations: before=%d after=%d", streamLenBefore, gotSL)
+				}
+				if gotDC, _ := b.client.ZCard(ctx, b.keys.delayed).Result(); gotDC != delayedCardBefore {
+					t.Fatalf("delayed ZCARD mutated during failed operations: before=%d after=%d", delayedCardBefore, gotDC)
+				}
+				if gotDL, _ := b.client.XLen(ctx, b.keys.dlq).Result(); gotDL != dlqLenBefore {
+					t.Fatalf("dlq XLEN mutated during failed operations: before=%d after=%d", dlqLenBefore, gotDL)
+				}
+				if gotIP, _ := b.client.HGet(ctx, b.keys.bytes, "recon_in_progress").Result(); gotIP != tc.inProg {
+					t.Fatalf("corrupted recon_in_progress altered: got=%q want=%q", gotIP, tc.inProg)
+				}
+				if gotG, _ := b.client.HGet(ctx, b.keys.bytes, "recon_gen").Result(); gotG != tc.gen {
+					t.Fatalf("corrupted recon_gen altered: got=%q want=%q", gotG, tc.gen)
+				}
+			})
 		}
 	})
 }

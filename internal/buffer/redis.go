@@ -108,21 +108,47 @@ type redisContentPayload struct {
 	EnqueuedAt time.Time         `json:"enqueued_at"`
 }
 
+// maxSafeCoordInt is 2^53 - 1 (9007199254740991), the largest non-negative integer that
+// Redis embedded Lua 5.1 IEEE-754 float64 represents with exact equality and exact +1
+// distinctness. Both Go and Lua enforce this identical upper bound on coordination fields.
+const maxSafeCoordInt int64 = (1 << 53) - 1
+
+// reconGenInt unmarshals either a JSON number or a decimal JSON string (written by Lua's
+// format_coord_int so generation tags up to 2^53-1 survive lua-cjson's 14-digit number limit).
+type reconGenInt int64
+
+func (r *reconGenInt) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*r = 0
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	n, err := parseNonNegCoordinationField("rg", s)
+	if err != nil {
+		return err
+	}
+	*r = reconGenInt(n)
+	return nil
+}
+
 // redisMessageMeta stores small mutable metadata (~180 B) and authoritative queue bucket.
 // Redis PEL is the sole authoritative source of in-flight ownership; no "in_flight" field is kept here.
 type redisMessageMeta struct {
-	Attempts        int    `json:"attempts"`
-	LastError       string `json:"last_error,omitempty"`
-	SendAtMs        int64  `json:"send_at_ms,omitempty"`
-	PayloadBytes    int64  `json:"payload_bytes"`
-	Bucket          string `json:"bucket"` // "stream" | "scheduled" | "dlq"
-	StreamID        string `json:"stream_id,omitempty"`
-	DLQID           string `json:"dlq_id,omitempty"`
-	ParkedReason    string `json:"parked_reason,omitempty"` // "" | "retry_full" | "dlq_full"
-	ParkedDLQReason string `json:"parked_dlq_reason,omitempty"`
-	ParkedAtMs      int64  `json:"parked_at_ms,omitempty"`
-	CreatedAtMs     int64  `json:"created_at_ms"`
-	ReconGen        int64  `json:"rg,omitempty"` // generation tag for chunked byte reconciliation
+	Attempts        int         `json:"attempts"`
+	LastError       string      `json:"last_error,omitempty"`
+	SendAtMs        int64       `json:"send_at_ms,omitempty"`
+	PayloadBytes    int64       `json:"payload_bytes"`
+	Bucket          string      `json:"bucket"` // "stream" | "scheduled" | "dlq"
+	StreamID        string      `json:"stream_id,omitempty"`
+	DLQID           string      `json:"dlq_id,omitempty"`
+	ParkedReason    string      `json:"parked_reason,omitempty"` // "" | "retry_full" | "dlq_full"
+	ParkedDLQReason string      `json:"parked_dlq_reason,omitempty"`
+	ParkedAtMs      int64       `json:"parked_at_ms,omitempty"`
+	CreatedAtMs     int64       `json:"created_at_ms"`
+	ReconGen        reconGenInt `json:"rg,omitempty"` // generation tag for chunked byte reconciliation
 }
 
 type leaseState uint8
@@ -267,76 +293,143 @@ local function redis_now_ms()
 	return (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
 end
 
--- Strictly parses an optional non-negative base-10 integer coordination field from a Redis hash.
+local MAX_SAFE_COORD_INT = 9007199254740991 -- 2^53 - 1 (exact IEEE-754 integer bound shared with Go)
+local MAX_SAFE_COORD_STR = '9007199254740991'
+
+local function format_coord_int(v)
+	return string.format('%.0f', v)
+end
+
+-- Exact decimal string comparison against 2^53 - 1 so values such as 2^53 (9007199254740992)
+-- or 2^53 + 1 (9007199254740993) are rejected cleanly without float64 rounding ambiguity.
+local function is_within_safe_int_decimal(s)
+	local trimmed = string.gsub(s, '^0+', '')
+	if trimmed == '' then
+		return true
+	end
+	if #trimmed < #MAX_SAFE_COORD_STR then
+		return true
+	end
+	if #trimmed > #MAX_SAFE_COORD_STR then
+		return false
+	end
+	return trimmed <= MAX_SAFE_COORD_STR
+end
+
+-- Strictly parses an optional non-negative base-10 integer coordination field in [0, 2^53 - 1].
 -- Missing field (false) defaults to 0; empty strings, negative integers, floats, whitespace, hex,
--- signs, or non-numeric strings fail closed with an explicit error reply without mutating state.
+-- signs, non-numeric strings, or values >= 2^53 fail closed without mutating state.
 local function read_nonneg_int_strict(hash_key, field)
 	local raw = redis.call('HGET', hash_key, field)
 	if raw == false then
 		return 0, nil
 	end
-	if type(raw) ~= 'string' or not string.match(raw, '^%d+$') then
+	if type(raw) ~= 'string' or not string.match(raw, '^%d+$') or not is_within_safe_int_decimal(raw) then
 		return nil, redis.error_reply('ERR corrupt coordination field ' .. field .. ': ' .. tostring(raw))
 	end
 	local v = tonumber(raw)
-	if v == nil or v < 0 or math.floor(v) ~= v then
+	if v == nil or v < 0 or v > MAX_SAFE_COORD_INT or math.floor(v) ~= v then
 		return nil, redis.error_reply('ERR corrupt coordination field ' .. field .. ': ' .. tostring(raw))
 	end
 	return v, nil
 end
 
-local function recon_active_gen(bytes_key)
-	if redis.call('HGET', bytes_key, 'recon_in_progress') == '1' then
-		return tonumber(redis.call('HGET', bytes_key, 'recon_gen') or '0') or 0
+-- Strictly validates recon_in_progress: absent or '0' -> '0', '1' -> '1', anything else fails closed.
+local function read_recon_in_progress_strict(hash_key)
+	local inProg = redis.call('HGET', hash_key, 'recon_in_progress')
+	if inProg == false or inProg == '0' then
+		return '0', nil
 	end
-	return 0
+	if inProg == '1' then
+		return '1', nil
+	end
+	return nil, redis.error_reply('ERR corrupt coordination field recon_in_progress: ' .. tostring(inProg))
 end
 
--- Invalidate any active byte-reconciliation generation when repairing a partial state,
--- because an interrupted script may have already mutated acc_<bucket> (e.g. via barrier_add
--- or barrier_move) before failing to persist metadata. Advancing recon_gen and clearing
--- recon_in_progress/recon_owner atomically fences out any in-progress peer sweep so a tainted
--- (double-counted or understated) accumulator can NEVER commit.
+-- Strictly parses an ARGV coordination integer in [0, 2^53 - 1] (or -1 when allow_neg_one is true).
+local function parse_arg_coord_int_strict(raw, field, allow_neg_one)
+	if raw == nil then
+		if allow_neg_one then
+			return -1, nil
+		end
+		return nil, redis.error_reply('ERR corrupt coordination arg ' .. field .. ': nil')
+	end
+	if allow_neg_one and raw == '-1' then
+		return -1, nil
+	end
+	if type(raw) ~= 'string' or not string.match(raw, '^%d+$') or not is_within_safe_int_decimal(raw) then
+		return nil, redis.error_reply('ERR corrupt coordination arg ' .. field .. ': ' .. tostring(raw))
+	end
+	local v = tonumber(raw)
+	if v == nil or v < 0 or v > MAX_SAFE_COORD_INT or math.floor(v) ~= v then
+		return nil, redis.error_reply('ERR corrupt coordination arg ' .. field .. ': ' .. tostring(raw))
+	end
+	return v, nil
+end
+
+-- Strictly inspects the active reconciliation generation. When recon_in_progress is absent or '0',
+-- returns (0, nil). When '1', strictly validates recon_gen in [1, 2^53 - 1]. Any malformed
+-- recon_in_progress or recon_gen fails closed with an error reply so callers abort BEFORE mutating state.
+local function recon_active_gen(bytes_key)
+	local inProg, perr = read_recon_in_progress_strict(bytes_key)
+	if perr then
+		return nil, perr
+	end
+	if inProg == '0' then
+		return 0, nil
+	end
+	local gen, gerr = read_nonneg_int_strict(bytes_key, 'recon_gen')
+	if gerr then
+		return nil, gerr
+	end
+	if gen == 0 then
+		return nil, redis.error_reply('ERR corrupt coordination field recon_gen: active sweep cannot have gen 0')
+	end
+	return gen, nil
+end
+
+-- Invalidate a validated active byte-reconciliation generation when repairing a partial state,
+-- because an interrupted script may have already mutated acc_<bucket> (e.g. via barrier_add_gen
+-- or barrier_move_gen) before failing to persist metadata. Advancing recon_gen and clearing
+-- recon_in_progress/recon_owner atomically fences out any in-progress peer sweep.
 -- CRITICAL: NEVER clear recon_del_dirty here — an unrelated entry repair must never erase
 -- evidence of an unfinished terminal deletion elsewhere in the same namespace!
-local function invalidate_active_recon(bytes_key)
-	local gen = recon_active_gen(bytes_key)
-	if gen > 0 then
+local function invalidate_active_recon_gen(bytes_key, active_gen)
+	if active_gen and active_gen > 0 then
 		redis.call('HSET', bytes_key,
-			'recon_gen', tostring(gen + 1),
+			'recon_gen', format_coord_int(active_gen + 1),
 			'recon_in_progress', '0',
 			'recon_owner', '')
 	end
 end
 
-local function barrier_add(bytes_key, m, bucket, delta)
-	local gen = recon_active_gen(bytes_key)
-	if gen > 0 and delta and delta > 0 and bucket and bucket ~= '' then
-		m['rg'] = gen
+local function barrier_add_gen(bytes_key, m, bucket, delta, active_gen)
+	if active_gen and active_gen > 0 and delta and delta > 0 and bucket and bucket ~= '' then
+		m['rg'] = format_coord_int(active_gen)
 		redis.call('HINCRBY', bytes_key, 'acc_' .. bucket, delta)
 	end
 end
 
 -- Failure-safe two-phase deletion barrier bracket for terminal deletions (Ack, CancelScheduled, PurgeDLQ).
--- Arming recon_del_dirty UNCONDITIONALLY BEFORE any destructive mutation (even when no byte sweep is
--- currently active, e.g. during Reconcile's pre-sweep entry-discovery phase) and disarming it ONLY AFTER
--- deleting metadata and adjusting acc_<bucket> guarantees:
---   1. Every successful deletion transitions recon_del_dirty as d -> d+1 -> d within one atomic Lua script,
---      so healthy deletions are completely invisible to peers and NEVER leave dirty markers or cause CAS starvation.
---   2. Every partially failed deletion (during active sweep, pre-sweep entry discovery, or idle steady state)
---      permanently increments recon_del_dirty by +1 (d -> d+1).
---   3. Combined with monotonic recon_del_clear_epoch (incremented ONLY when start clears recon_del_dirty > 0 -> 0),
---      the (recon_del_dirty, recon_del_clear_epoch) CAS in start prevents both pre-sweep missed deletions and ABA.
+-- Strictly validates BOTH recon_del_dirty (including pre-increment < 2^53 - 1 check) AND recon_active_gen
+-- BEFORE arming recon_del_dirty or executing any destructive HDEL/XACK/XDEL/ZREM.
 local function barrier_del_begin(bytes_key, m)
 	if not m then
 		return 0, false, nil
 	end
-	local _, derr = read_nonneg_int_strict(bytes_key, 'recon_del_dirty')
+	local curDirty, derr = read_nonneg_int_strict(bytes_key, 'recon_del_dirty')
 	if derr then
 		return 0, false, derr
 	end
+	if curDirty >= MAX_SAFE_COORD_INT then
+		return 0, false, redis.error_reply('ERR coordination field recon_del_dirty overflow')
+	end
+	local activeGen, gerr = recon_active_gen(bytes_key)
+	if gerr then
+		return 0, false, gerr
+	end
 	redis.call('HINCRBY', bytes_key, 'recon_del_dirty', 1)
-	return recon_active_gen(bytes_key), true, nil
+	return activeGen, true, nil
 end
 
 local function barrier_del_commit(bytes_key, m, bucket, delta, active_gen, armed)
@@ -349,10 +442,9 @@ local function barrier_del_commit(bytes_key, m, bucket, delta, active_gen, armed
 	redis.call('HINCRBY', bytes_key, 'recon_del_dirty', -1)
 end
 
-local function barrier_move(bytes_key, m, from_bucket, to_bucket, delta)
-	local gen = recon_active_gen(bytes_key)
-	if gen > 0 and delta and delta > 0 and to_bucket and to_bucket ~= '' then
-		if tonumber(m['rg'] or '0') == gen then
+local function barrier_move_gen(bytes_key, m, from_bucket, to_bucket, delta, active_gen)
+	if active_gen and active_gen > 0 and delta and delta > 0 and to_bucket and to_bucket ~= '' then
+		if tonumber(m['rg'] or '0') == active_gen then
 			if from_bucket ~= to_bucket then
 				if from_bucket and from_bucket ~= '' then
 					redis.call('HINCRBY', bytes_key, 'acc_' .. from_bucket, -delta)
@@ -360,7 +452,7 @@ local function barrier_move(bytes_key, m, from_bucket, to_bucket, delta)
 				redis.call('HINCRBY', bytes_key, 'acc_' .. to_bucket, delta)
 			end
 		else
-			m['rg'] = gen
+			m['rg'] = format_coord_int(active_gen)
 			redis.call('HINCRBY', bytes_key, 'acc_' .. to_bucket, delta)
 		end
 	end
@@ -412,6 +504,8 @@ end
 if get_bytes(KEYS[4], 'stream') + payloadBytes > maxStreamBytes then
 	return 0
 end
+local activeGen, gerr = recon_active_gen(KEYS[4])
+if gerr then return gerr end
 
 -- Write largest value first so maxmemory OOM fails before mutating queue membership.
 redis.call('HSET', KEYS[2], msgID, contentJSON)
@@ -419,7 +513,7 @@ local sid = redis.call('XADD', KEYS[1], '*', 'id', msgID)
 local m = cjson.decode(metaJSON)
 m['stream_id'] = sid
 m['bucket'] = 'stream'
-barrier_add(KEYS[4], m, 'stream', payloadBytes)
+barrier_add_gen(KEYS[4], m, 'stream', payloadBytes, activeGen)
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 incr_bytes(KEYS[4], 'stream', payloadBytes)
 return 1
@@ -454,6 +548,8 @@ end
 if get_bytes(KEYS[4], 'scheduled') + payloadBytes > maxSchedBytes then
 	return 0
 end
+local activeGen, gerr = recon_active_gen(KEYS[4])
+if gerr then return gerr end
 
 -- Write largest value first, establish authoritative delayed membership before meta, then account bytes.
 redis.call('HSET', KEYS[2], msgID, contentJSON)
@@ -461,7 +557,7 @@ redis.call('ZADD', KEYS[1], dueMs, msgID)
 local m = cjson.decode(metaJSON)
 m['bucket'] = 'scheduled'
 m['send_at_ms'] = dueMs
-barrier_add(KEYS[4], m, 'scheduled', payloadBytes)
+barrier_add_gen(KEYS[4], m, 'scheduled', payloadBytes, activeGen)
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 incr_bytes(KEYS[4], 'scheduled', payloadBytes)
 return 1
@@ -494,6 +590,8 @@ local ids = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', nowMs, 'LIMIT', 0, limi
 if #ids == 0 then
 	return {0, 0}
 end
+local activeGen, gerr = recon_active_gen(KEYS[4])
+if gerr then return gerr end
 
 local curStreamBytes = get_bytes(KEYS[4], 'stream')
 local promoted = 0
@@ -518,7 +616,7 @@ for _, id in ipairs(ids) do
 		m['dlq_id'] = ''
 		m['parked_reason'] = ''
 		m['parked_at_ms'] = 0
-		barrier_move(KEYS[4], m, fromBucket, 'stream', b)
+		barrier_move_gen(KEYS[4], m, fromBucket, 'stream', b, activeGen)
 		redis.call('HSET', KEYS[3], id, cjson.encode(m))
 		move_bytes(KEYS[4], fromBucket, 'stream', b)
 		curStreamBytes = curStreamBytes + b
@@ -648,6 +746,8 @@ local fromBucket = meta_bucket(m, 'stream')
 
 local curCount = redis.call('ZCARD', KEYS[2])
 local curSchedBytes = get_bytes(KEYS[4], 'scheduled')
+local activeGen, gerr = recon_active_gen(KEYS[4])
+if gerr then return gerr end
 if curCount >= maxDelayedCount or (curSchedBytes + b > maxDelayedBytes) then
 	-- Do NOT XACK/XDEL: mark parked_reason so recovery bypasses poison-pill MaxDeliveries.
 	m['parked_reason'] = 'retry_full'
@@ -669,7 +769,7 @@ m['dlq_id'] = ''
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
-barrier_move(KEYS[4], m, fromBucket, 'scheduled', b)
+barrier_move_gen(KEYS[4], m, fromBucket, 'scheduled', b, activeGen)
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 move_bytes(KEYS[4], fromBucket, 'scheduled', b)
 return 1
@@ -709,6 +809,8 @@ local fromBucket = meta_bucket(m, 'stream')
 
 local curDLQCount = redis.call('XLEN', KEYS[2])
 local curDLQBytes = get_bytes(KEYS[4], 'dlq')
+local activeGen, gerr = recon_active_gen(KEYS[4])
+if gerr then return gerr end
 if curDLQCount >= dlqMaxEntries or (curDLQBytes + b > maxDLQBytes) then
 	-- Do NOT XACK/XDEL or trim older DLQ entries: park safely in PEL.
 	m['parked_reason'] = 'dlq_full'
@@ -719,7 +821,7 @@ if curDLQCount >= dlqMaxEntries or (curDLQBytes + b > maxDLQBytes) then
 	return -3
 end
 
-local did = redis.call('XADD', KEYS[2], '*', 'id', msgID, 'reason', reason, 'error', lastErr, 'failed_at', tostring(nowMs))
+local did = redis.call('XADD', KEYS[2], '*', 'id', msgID, 'reason', reason, 'error', lastErr, 'failed_at', format_coord_int(nowMs))
 redis.call('XACK', KEYS[1], group, sid)
 redis.call('XDEL', KEYS[1], sid)
 m['attempts'] = newAttempts
@@ -730,7 +832,7 @@ m['dlq_id'] = did
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
-barrier_move(KEYS[4], m, fromBucket, 'dlq', b)
+barrier_move_gen(KEYS[4], m, fromBucket, 'dlq', b, activeGen)
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 move_bytes(KEYS[4], fromBucket, 'dlq', b)
 return 1
@@ -787,6 +889,8 @@ local fromBucket = meta_bucket(m, 'dlq')
 if redis.call('XLEN', KEYS[2]) >= readyCap or (get_bytes(KEYS[4], 'stream') + b > maxStreamBytes) then
 	return -2
 end
+local activeGen, gerr = recon_active_gen(KEYS[4])
+if gerr then return gerr end
 
 local sid = redis.call('XADD', KEYS[2], '*', 'id', msgID)
 redis.call('XDEL', KEYS[1], did)
@@ -799,7 +903,7 @@ m['dlq_id'] = ''
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
-barrier_move(KEYS[4], m, fromBucket, 'stream', b)
+barrier_move_gen(KEYS[4], m, fromBucket, 'stream', b, activeGen)
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 move_bytes(KEYS[4], fromBucket, 'stream', b)
 return 1
@@ -862,6 +966,16 @@ local err = check_type(KEYS[1], 'stream') or check_type(KEYS[2], 'zset') or chec
 	or check_type(KEYS[4], 'hash') or check_type(KEYS[5], 'hash') or check_type(KEYS[6], 'hash')
 if err then return err end
 
+-- Strictly validate active sweep generation BEFORE performing any repair mutation.
+local activeGen, gerr = recon_active_gen(KEYS[6])
+if gerr then return gerr end
+local function check_can_invalidate_recon()
+	if activeGen >= MAX_SAFE_COORD_INT then
+		return redis.error_reply('ERR coordination field recon_gen overflow')
+	end
+	return nil
+end
+
 local group = ARGV[1]
 local msgID = ARGV[2]
 local minOrphanAgeMs = tonumber(ARGV[3])
@@ -889,6 +1003,8 @@ if not rawMeta then
 	local inDLQ = (validHintDid ~= '')
 	if inStream or inDelayed or inDLQ then
 		if hasPayload then
+			local invErr = check_can_invalidate_recon()
+			if invErr then return invErr end
 			local b = tonumber(redis.call('HSTRLEN', KEYS[4], msgID)) or 0
 			local m = {
 				attempts = 0,
@@ -904,7 +1020,7 @@ if not rawMeta then
 				end
 				m['bucket'] = 'stream'
 				m['stream_id'] = validHintSid
-				invalidate_active_recon(KEYS[6])
+				invalidate_active_recon_gen(KEYS[6], activeGen)
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 				return 'partial_enqueue_repaired'
 			elseif inDelayed then
@@ -913,13 +1029,13 @@ if not rawMeta then
 				end
 				m['bucket'] = 'scheduled'
 				m['send_at_ms'] = tonumber(delayedScore) or nowMs
-				invalidate_active_recon(KEYS[6])
+				invalidate_active_recon_gen(KEYS[6], activeGen)
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 				return 'partial_enqueue_repaired'
 			else
 				m['bucket'] = 'dlq'
 				m['dlq_id'] = validHintDid
-				invalidate_active_recon(KEYS[6])
+				invalidate_active_recon_gen(KEYS[6], activeGen)
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 				return 'partial_dlq_repaired'
 			end
@@ -1003,6 +1119,8 @@ local inPEL = (inStream and #redis.call('XPENDING', KEYS[1], group, liveSid, liv
 local inDLQ = (liveDid ~= '')
 
 if not hasPayload and (inStream or inDelayed or inDLQ) then
+	local invErr = check_can_invalidate_recon()
+	if invErr then return invErr end
 	if inStream then
 		if inPEL then
 			redis.call('XACK', KEYS[1], group, liveSid)
@@ -1016,12 +1134,14 @@ if not hasPayload and (inStream or inDelayed or inDLQ) then
 		redis.call('XDEL', KEYS[3], liveDid)
 	end
 	redis.call('HDEL', KEYS[5], msgID)
-	invalidate_active_recon(KEYS[6])
+	invalidate_active_recon_gen(KEYS[6], activeGen)
 	return 'missing_payload_repaired'
 end
 
 -- Partial DLQ or Replay transition: present in BOTH stream and DLQ.
 if inStream and inDLQ then
+	local invErr = check_can_invalidate_recon()
+	if invErr then return invErr end
 	if oldBucket == 'dlq' then
 		redis.call('XDEL', KEYS[3], liveDid)
 		if inDelayed then
@@ -1037,7 +1157,7 @@ if inStream and inDLQ then
 		m['parked_dlq_reason'] = ''
 		m['parked_at_ms'] = 0
 		m['rg'] = nil
-		invalidate_active_recon(KEYS[6])
+		invalidate_active_recon_gen(KEYS[6], activeGen)
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_replay_repaired'
 	else
@@ -1055,7 +1175,7 @@ if inStream and inDLQ then
 		m['parked_dlq_reason'] = ''
 		m['parked_at_ms'] = 0
 		m['rg'] = nil
-		invalidate_active_recon(KEYS[6])
+		invalidate_active_recon_gen(KEYS[6], activeGen)
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_dlq_repaired'
 	end
@@ -1065,6 +1185,8 @@ end
 -- Distinguish strictly via recorded source bucket (oldBucket), NOT inPEL, so a partial
 -- nackRetryScript after XACK and before XDEL (where inPEL==false) is NEVER misclassified as promote.
 if inStream and inDelayed then
+	local invErr = check_can_invalidate_recon()
+	if invErr then return invErr end
 	if oldBucket == 'scheduled' then
 		redis.call('ZREM', KEYS[2], msgID)
 		m['bucket'] = 'stream'
@@ -1073,7 +1195,7 @@ if inStream and inDelayed then
 		m['parked_reason'] = ''
 		m['parked_at_ms'] = 0
 		m['rg'] = nil
-		invalidate_active_recon(KEYS[6])
+		invalidate_active_recon_gen(KEYS[6], activeGen)
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_promote_repaired'
 	else
@@ -1089,7 +1211,7 @@ if inStream and inDelayed then
 		m['parked_dlq_reason'] = ''
 		m['parked_at_ms'] = 0
 		m['rg'] = nil
-		invalidate_active_recon(KEYS[6])
+		invalidate_active_recon_gen(KEYS[6], activeGen)
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_retry_repaired'
 	end
@@ -1097,6 +1219,8 @@ end
 
 -- Defensive: present in BOTH delayed and DLQ.
 if inDelayed and inDLQ then
+	local invErr = check_can_invalidate_recon()
+	if invErr then return invErr end
 	redis.call('ZREM', KEYS[2], msgID)
 	m['bucket'] = 'dlq'
 	m['stream_id'] = ''
@@ -1105,7 +1229,7 @@ if inDelayed and inDLQ then
 	m['parked_dlq_reason'] = ''
 	m['parked_at_ms'] = 0
 	m['rg'] = nil
-	invalidate_active_recon(KEYS[6])
+	invalidate_active_recon_gen(KEYS[6], activeGen)
 	redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 	return 'partial_dlq_repaired'
 end
@@ -1115,8 +1239,10 @@ if not inStream and not inDelayed and not inDLQ then
 	-- Every intentional deletion (cancelScheduled, ackStream, purgeDLQ) deletes payload BEFORE meta.
 	-- Therefore a missing-payload orphan meta is always an interrupted deletion (never resurrect).
 	if not hasPayload then
+		local invErr = check_can_invalidate_recon()
+		if invErr then return invErr end
 		redis.call('HDEL', KEYS[5], msgID)
-		invalidate_active_recon(KEYS[6])
+		invalidate_active_recon_gen(KEYS[6], activeGen)
 		return 'orphan_meta_deleted'
 	end
 	-- Defensive recovery: if delayed ZSET member is missing while payload + scheduled meta survive
@@ -1124,15 +1250,19 @@ if not inStream and not inDelayed and not inDLQ then
 	-- resurrecting cancelled entries (which have already deleted payloads).
 	local sendAtMs = tonumber(m['send_at_ms']) or 0
 	if oldBucket == 'scheduled' and sendAtMs > 0 then
+		local invErr = check_can_invalidate_recon()
+		if invErr then return invErr end
 		redis.call('ZADD', KEYS[2], sendAtMs, msgID)
-		invalidate_active_recon(KEYS[6])
+		invalidate_active_recon_gen(KEYS[6], activeGen)
 		return 'partial_scheduled_enqueue_repaired'
 	end
 	local createdAt = tonumber(m['created_at_ms']) or 0
 	if nowMs - createdAt >= minOrphanAgeMs then
+		local invErr = check_can_invalidate_recon()
+		if invErr then return invErr end
 		redis.call('HDEL', KEYS[4], msgID)
 		redis.call('HDEL', KEYS[5], msgID)
-		invalidate_active_recon(KEYS[6])
+		invalidate_active_recon_gen(KEYS[6], activeGen)
 		return 'orphan_meta_deleted'
 	end
 	return 'ok'
@@ -1156,12 +1286,16 @@ local bucketChanged = (actualBucket ~= oldBucket)
 local ptrChanged = (metaSid ~= wantSid or metaDid ~= wantDid)
 
 if bucketChanged or ptrChanged or deduped then
+	if bucketChanged then
+		local invErr = check_can_invalidate_recon()
+		if invErr then return invErr end
+	end
 	m['bucket'] = actualBucket
 	m['stream_id'] = wantSid
 	m['dlq_id'] = wantDid
 	if bucketChanged then
 		m['rg'] = nil
-		invalidate_active_recon(KEYS[6])
+		invalidate_active_recon_gen(KEYS[6], activeGen)
 	end
 	if actualBucket == 'dlq' and (bucketChanged or metaDid ~= wantDid) then
 		m['parked_reason'] = ''
@@ -1229,20 +1363,21 @@ local mode = ARGV[1]
 if mode == 'start' then
 	local owner = ARGV[2] or ''
 	local leaseTTLMs = tonumber(ARGV[3]) or 15000
-	local clearDirty = tonumber(ARGV[4])
-	local clearEpoch = tonumber(ARGV[5])
-	if clearDirty == nil then
-		clearDirty = -1
-	end
-	if clearEpoch == nil then
-		clearEpoch = -1
-	end
+	local clearDirty, cdErr = parse_arg_coord_int_strict(ARGV[4], 'clearDirty', true)
+	if cdErr then return cdErr end
+	local clearEpoch, ceErr = parse_arg_coord_int_strict(ARGV[5], 'clearEpoch', true)
+	if ceErr then return ceErr end
 	if leaseTTLMs < 100 then
 		leaseTTLMs = 100
 	end
 	local nowMs = redis_now_ms()
+	local inProg, perr = read_recon_in_progress_strict(KEYS[2])
+	if perr then return perr end
 	local curGen, gerr = read_nonneg_int_strict(KEYS[2], 'recon_gen')
 	if gerr then return gerr end
+	if inProg == '1' and curGen == 0 then
+		return redis.error_reply('ERR corrupt coordination field recon_gen: active sweep cannot have gen 0')
+	end
 	local curDirty, derr = read_nonneg_int_strict(KEYS[2], 'recon_del_dirty')
 	if derr then return derr end
 	local curEpoch, eerr = read_nonneg_int_strict(KEYS[2], 'recon_del_clear_epoch')
@@ -1252,16 +1387,22 @@ if mode == 'start' then
 		if clearDirty < 0 or clearDirty ~= curDirty or clearEpoch ~= curEpoch then
 			-- Unresolved deletion tombstones exist that were not covered by caller's full entry scan
 			-- (including partial deletions that began during pre-sweep entry discovery or after an ABA reset).
-			if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
+			if inProg == '1' then
+				if curGen >= MAX_SAFE_COORD_INT then
+					return redis.error_reply('ERR coordination field recon_gen overflow')
+				end
 				redis.call('HSET', KEYS[2],
-					'recon_gen', tostring(curGen + 1),
+					'recon_gen', format_coord_int(curGen + 1),
 					'recon_in_progress', '0',
 					'recon_owner', '')
 			end
 			return {-2, curGen, curDirty, curEpoch}
 		end
+		if curEpoch >= MAX_SAFE_COORD_INT then
+			return redis.error_reply('ERR coordination field recon_del_clear_epoch overflow')
+		end
 		nextEpoch = curEpoch + 1
-	elseif redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
+	elseif inProg == '1' then
 		local hb = tonumber(redis.call('HGET', KEYS[2], 'recon_heartbeat_ms') or '0') or 0
 		local ageMs = nowMs - hb
 		if curGen > 0 and ageMs < leaseTTLMs then
@@ -1270,15 +1411,18 @@ if mode == 'start' then
 			return {0, curGen, remMs, 0}
 		end
 	end
+	if curGen >= MAX_SAFE_COORD_INT then
+		return redis.error_reply('ERR coordination field recon_gen overflow')
+	end
 	local gen = curGen + 1
 	redis.call('HSET', KEYS[2],
-		'recon_gen', tostring(gen),
+		'recon_gen', format_coord_int(gen),
 		'recon_in_progress', '1',
 		'recon_owner', owner,
-		'recon_started_ms', tostring(nowMs),
-		'recon_heartbeat_ms', tostring(nowMs),
+		'recon_started_ms', format_coord_int(nowMs),
+		'recon_heartbeat_ms', format_coord_int(nowMs),
 		'recon_del_dirty', '0',
-		'recon_del_clear_epoch', tostring(nextEpoch),
+		'recon_del_clear_epoch', format_coord_int(nextEpoch),
 		'acc_stream', '0',
 		'acc_scheduled', '0',
 		'acc_dlq', '0')
@@ -1290,29 +1434,39 @@ if mode == 'chunk' then
 	if (#ARGV - 3) > maxChunkIDs then
 		return redis.error_reply('ERR reconcileBytesScript chunk exceeds hard 64-ID limit')
 	end
-	local gen = tonumber(ARGV[2]) or 0
+	local gen, genArgErr = parse_arg_coord_int_strict(ARGV[2], 'gen', false)
+	if genArgErr then return genArgErr end
 	local owner = ARGV[3] or ''
+	local inProg, perr = read_recon_in_progress_strict(KEYS[2])
+	if perr then return perr end
 	local curDirty, derr = read_nonneg_int_strict(KEYS[2], 'recon_del_dirty')
 	if derr then return derr end
 	local _, eerr = read_nonneg_int_strict(KEYS[2], 'recon_del_clear_epoch')
 	if eerr then return eerr end
 	local curGen, gerr = read_nonneg_int_strict(KEYS[2], 'recon_gen')
 	if gerr then return gerr end
-	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1'
+	if inProg == '1' and curGen == 0 then
+		return redis.error_reply('ERR corrupt coordination field recon_gen: active sweep cannot have gen 0')
+	end
+	if inProg ~= '1'
 		or curGen ~= gen
 		or (redis.call('HGET', KEYS[2], 'recon_owner') or '') ~= owner then
 		return -1
 	end
 	if curDirty > 0 then
+		if curGen >= MAX_SAFE_COORD_INT then
+			return redis.error_reply('ERR coordination field recon_gen overflow')
+		end
 		-- A terminal deletion script failed mid-flight: invalidate this active generation
 		-- WITHOUT clearing recon_del_dirty so full tombstone cleanup runs before committing.
 		redis.call('HSET', KEYS[2],
-			'recon_gen', tostring(gen + 1),
+			'recon_gen', format_coord_int(gen + 1),
 			'recon_in_progress', '0',
 			'recon_owner', '')
 		return -2
 	end
-	redis.call('HSET', KEYS[2], 'recon_heartbeat_ms', tostring(redis_now_ms()))
+	redis.call('HSET', KEYS[2], 'recon_heartbeat_ms', format_coord_int(redis_now_ms()))
+	local genStr = format_coord_int(gen)
 	local dStream = 0
 	local dSched = 0
 	local dDLQ = 0
@@ -1323,7 +1477,7 @@ if mode == 'chunk' then
 		if raw then
 			local ok, m = pcall(cjson.decode, raw)
 			if ok and type(m) == 'table' and (tonumber(m['rg'] or '0') or 0) < gen then
-				m['rg'] = gen
+				m['rg'] = genStr
 				redis.call('HSET', KEYS[1], id, cjson.encode(m))
 				local pb = tonumber(m['payload_bytes']) or 0
 				local bucket = m['bucket']
@@ -1353,24 +1507,33 @@ if mode == 'chunk' then
 end
 
 if mode == 'finish' then
-	local gen = tonumber(ARGV[2]) or 0
+	local gen, genArgErr = parse_arg_coord_int_strict(ARGV[2], 'gen', false)
+	if genArgErr then return genArgErr end
 	local owner = ARGV[3] or ''
+	local inProg, perr = read_recon_in_progress_strict(KEYS[2])
+	if perr then return perr end
 	local curDirty, derr = read_nonneg_int_strict(KEYS[2], 'recon_del_dirty')
 	if derr then return derr end
 	local _, eerr = read_nonneg_int_strict(KEYS[2], 'recon_del_clear_epoch')
 	if eerr then return eerr end
 	local curGen, gerr = read_nonneg_int_strict(KEYS[2], 'recon_gen')
 	if gerr then return gerr end
-	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1'
+	if inProg == '1' and curGen == 0 then
+		return redis.error_reply('ERR corrupt coordination field recon_gen: active sweep cannot have gen 0')
+	end
+	if inProg ~= '1'
 		or curGen ~= gen
 		or (redis.call('HGET', KEYS[2], 'recon_owner') or '') ~= owner then
 		return -1
 	end
 	if curDirty > 0 then
+		if curGen >= MAX_SAFE_COORD_INT then
+			return redis.error_reply('ERR coordination field recon_gen overflow')
+		end
 		-- Refuse to commit potentially overstated/understated accumulators; preserve recon_del_dirty
 		-- so full tombstone cleanup must run before any fresh sweep can commit.
 		redis.call('HSET', KEYS[2],
-			'recon_gen', tostring(gen + 1),
+			'recon_gen', format_coord_int(gen + 1),
 			'recon_in_progress', '0',
 			'recon_owner', '')
 		return -2
@@ -1389,23 +1552,31 @@ if mode == 'finish' then
 	local repaired = 0
 	if curStream ~= accStream or curSched ~= accSched or curDLQ ~= accDLQ then
 		redis.call('HSET', KEYS[2],
-			'stream', tostring(accStream),
-			'scheduled', tostring(accSched),
-			'dlq', tostring(accDLQ))
+			'stream', format_coord_int(accStream),
+			'scheduled', format_coord_int(accSched),
+			'dlq', format_coord_int(accDLQ))
 		repaired = 1
 	end
 	redis.call('HSET', KEYS[2],
 		'recon_in_progress', '0',
 		'recon_owner', '',
-		'recon_completed_gen', tostring(gen))
+		'recon_completed_gen', format_coord_int(gen))
 	return repaired
 end
 
 if mode == 'abort' then
-	local gen = tonumber(ARGV[2]) or 0
+	local gen, genArgErr = parse_arg_coord_int_strict(ARGV[2], 'gen', false)
+	if genArgErr then return genArgErr end
 	local owner = ARGV[3] or ''
-	if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1'
-		and (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) == gen
+	local inProg, perr = read_recon_in_progress_strict(KEYS[2])
+	if perr then return perr end
+	local curGen, gerr = read_nonneg_int_strict(KEYS[2], 'recon_gen')
+	if gerr then return gerr end
+	if inProg == '1' and curGen == 0 then
+		return redis.error_reply('ERR corrupt coordination field recon_gen: active sweep cannot have gen 0')
+	end
+	if inProg == '1'
+		and curGen == gen
 		and (redis.call('HGET', KEYS[2], 'recon_owner') or '') == owner then
 		-- Release active sweep ownership WITHOUT clearing recon_del_dirty: aborting a cancelled
 		-- sweep does not clean up any interrupted deletion tombstones elsewhere in the namespace.
@@ -2741,8 +2912,8 @@ func parseNonNegCoordinationField(field string, raw any) (int64, error) {
 		}
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n < 0 {
-		return 0, fmt.Errorf("corrupt coordination field %s: invalid value %q", field, s)
+	if err != nil || n < 0 || n > maxSafeCoordInt {
+		return 0, fmt.Errorf("corrupt coordination field %s: out-of-range value %q (max %d)", field, s, maxSafeCoordInt)
 	}
 	return n, nil
 }
@@ -3236,6 +3407,9 @@ func (b *RedisBuffer) waitForPeerReconcile(ctx context.Context, targetGen int64,
 		}
 
 		inProg := strAt(0)
+		if vals[0] != nil && inProg != "0" && inProg != "1" {
+			return false, fmt.Errorf("corrupt coordination field recon_in_progress: invalid value %q", inProg)
+		}
 		curGen, err := parseNonNegCoordinationField("recon_gen", vals[1])
 		if err != nil {
 			return false, err
