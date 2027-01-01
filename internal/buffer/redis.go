@@ -188,15 +188,20 @@ type RedisBuffer struct {
 	depthAttemptedAt atomic.Int64
 	refreshing       atomic.Bool
 
-	closed    atomic.Bool
-	bgMu      sync.Mutex
-	bgCtx     context.Context
-	bgCancel  context.CancelFunc
-	bgWg      sync.WaitGroup
-	dequeueWg sync.WaitGroup
+	closed           atomic.Bool
+	reconcileBytesMu sync.Mutex
+	bgMu             sync.Mutex
+	bgCtx            context.Context
+	bgCancel         context.CancelFunc
+	bgWg             sync.WaitGroup
+	dequeueWg        sync.WaitGroup
 }
 
-// ── 11 Atomic Redis Lua Scripts ───────────────────────────────────────────────
+// errCorruptStreamEntry marks a stream entry that was genuinely corrupt/unrecoverable
+// and already handled via handleCorruptStreamEntry (distinct from transient Redis errors).
+var errCorruptStreamEntry = errors.New("corrupt redis stream entry")
+
+// ── 12 Atomic Redis Lua Scripts ───────────────────────────────────────────────
 
 const luaHelpers = `
 local function check_type(k, expected)
@@ -260,6 +265,20 @@ local function recon_active_gen(bytes_key)
 		return tonumber(redis.call('HGET', bytes_key, 'recon_gen') or '0') or 0
 	end
 	return 0
+end
+
+-- Invalidate any active byte-reconciliation generation when repairing a partial state,
+-- because an interrupted script may have already mutated acc_<bucket> (e.g. via barrier_add
+-- or barrier_move) before failing to persist metadata. Advancing recon_gen and clearing
+-- recon_in_progress atomically prevents any in-progress peer sweep from committing a tainted
+-- (double-counted or understated) accumulator; callers immediately invoke reconcileBytes(ctx, true).
+local function invalidate_active_recon(bytes_key)
+	local gen = recon_active_gen(bytes_key)
+	if gen > 0 then
+		redis.call('HSET', bytes_key,
+			'recon_gen', tostring(gen + 1),
+			'recon_in_progress', '0')
+	end
 end
 
 local function barrier_add(bytes_key, m, bucket, delta)
@@ -827,7 +846,7 @@ if not rawMeta then
 				end
 				m['bucket'] = 'stream'
 				m['stream_id'] = validHintSid
-				barrier_add(KEYS[6], m, 'stream', b)
+				invalidate_active_recon(KEYS[6])
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 				return 'partial_enqueue_repaired'
 			elseif inDelayed then
@@ -836,13 +855,13 @@ if not rawMeta then
 				end
 				m['bucket'] = 'scheduled'
 				m['send_at_ms'] = tonumber(delayedScore) or nowMs
-				barrier_add(KEYS[6], m, 'scheduled', b)
+				invalidate_active_recon(KEYS[6])
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 				return 'partial_enqueue_repaired'
 			else
 				m['bucket'] = 'dlq'
 				m['dlq_id'] = validHintDid
-				barrier_add(KEYS[6], m, 'dlq', b)
+				invalidate_active_recon(KEYS[6])
 				redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 				return 'partial_dlq_repaired'
 			end
@@ -939,7 +958,7 @@ if not hasPayload and (inStream or inDelayed or inDLQ) then
 		redis.call('XDEL', KEYS[3], liveDid)
 	end
 	redis.call('HDEL', KEYS[5], msgID)
-	barrier_del(KEYS[6], m, oldBucket, b)
+	invalidate_active_recon(KEYS[6])
 	return 'missing_payload_repaired'
 end
 
@@ -959,7 +978,8 @@ if inStream and inDLQ then
 		m['parked_reason'] = ''
 		m['parked_dlq_reason'] = ''
 		m['parked_at_ms'] = 0
-		barrier_move(KEYS[6], m, oldBucket, 'stream', b)
+		m['rg'] = nil
+		invalidate_active_recon(KEYS[6])
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_replay_repaired'
 	else
@@ -976,7 +996,8 @@ if inStream and inDLQ then
 		m['parked_reason'] = ''
 		m['parked_dlq_reason'] = ''
 		m['parked_at_ms'] = 0
-		barrier_move(KEYS[6], m, oldBucket, 'dlq', b)
+		m['rg'] = nil
+		invalidate_active_recon(KEYS[6])
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_dlq_repaired'
 	end
@@ -993,7 +1014,8 @@ if inStream and inDelayed then
 		m['dlq_id'] = ''
 		m['parked_reason'] = ''
 		m['parked_at_ms'] = 0
-		barrier_move(KEYS[6], m, oldBucket, 'stream', b)
+		m['rg'] = nil
+		invalidate_active_recon(KEYS[6])
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_promote_repaired'
 	else
@@ -1008,7 +1030,8 @@ if inStream and inDelayed then
 		m['parked_reason'] = ''
 		m['parked_dlq_reason'] = ''
 		m['parked_at_ms'] = 0
-		barrier_move(KEYS[6], m, oldBucket, 'scheduled', b)
+		m['rg'] = nil
+		invalidate_active_recon(KEYS[6])
 		redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 		return 'partial_retry_repaired'
 	end
@@ -1023,7 +1046,8 @@ if inDelayed and inDLQ then
 	m['parked_reason'] = ''
 	m['parked_dlq_reason'] = ''
 	m['parked_at_ms'] = 0
-	barrier_move(KEYS[6], m, oldBucket, 'dlq', b)
+	m['rg'] = nil
+	invalidate_active_recon(KEYS[6])
 	redis.call('HSET', KEYS[5], msgID, cjson.encode(m))
 	return 'partial_dlq_repaired'
 end
@@ -1034,7 +1058,7 @@ if not inStream and not inDelayed and not inDLQ then
 	-- Therefore a missing-payload orphan meta is always an interrupted deletion (never resurrect).
 	if not hasPayload then
 		redis.call('HDEL', KEYS[5], msgID)
-		barrier_del(KEYS[6], m, oldBucket, b)
+		invalidate_active_recon(KEYS[6])
 		return 'orphan_meta_deleted'
 	end
 	-- Defensive recovery: if delayed ZSET member is missing while payload + scheduled meta survive
@@ -1043,13 +1067,14 @@ if not inStream and not inDelayed and not inDLQ then
 	local sendAtMs = tonumber(m['send_at_ms']) or 0
 	if oldBucket == 'scheduled' and sendAtMs > 0 then
 		redis.call('ZADD', KEYS[2], sendAtMs, msgID)
+		invalidate_active_recon(KEYS[6])
 		return 'partial_scheduled_enqueue_repaired'
 	end
 	local createdAt = tonumber(m['created_at_ms']) or 0
 	if nowMs - createdAt >= minOrphanAgeMs then
 		redis.call('HDEL', KEYS[4], msgID)
 		redis.call('HDEL', KEYS[5], msgID)
-		barrier_del(KEYS[6], m, oldBucket, b)
+		invalidate_active_recon(KEYS[6])
 		return 'orphan_meta_deleted'
 	end
 	return 'ok'
@@ -1077,7 +1102,8 @@ if bucketChanged or ptrChanged or deduped then
 	m['stream_id'] = wantSid
 	m['dlq_id'] = wantDid
 	if bucketChanged then
-		barrier_move(KEYS[6], m, oldBucket, actualBucket, b)
+		m['rg'] = nil
+		invalidate_active_recon(KEYS[6])
 	end
 	if actualBucket == 'dlq' and (bucketChanged or metaDid ~= wantDid) then
 		m['parked_reason'] = ''
@@ -1155,6 +1181,10 @@ if mode == 'start' then
 end
 
 if mode == 'chunk' then
+	local maxChunkIDs = 64
+	if (#ARGV - 2) > maxChunkIDs then
+		return redis.error_reply('ERR reconcileBytesScript chunk exceeds hard 64-ID limit')
+	end
 	local gen = tonumber(ARGV[2]) or 0
 	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1' or (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) ~= gen then
 		return -1
@@ -1823,8 +1853,13 @@ func (b *RedisBuffer) recoverPartialEnqueue(ctx context.Context, msgID string, _
 		metrics.RedisReconciledTotal.WithLabelValues(action).Inc()
 		log.Printf("[WARN] Redis enqueue retry recovered msg_id=%s action=%s", msgID, action)
 	}
-	if action == "partial_enqueue_repaired" || action == "partial_dlq_repaired" {
+	if action != "" && action != "ok" &&
+		action != "orphan_payload_deleted" &&
+		action != "orphan_stream_deleted" &&
+		action != "orphan_delayed_deleted" &&
+		action != "orphan_dlq_deleted" {
 		if repaired, bErr := b.reconcileBytes(ctx, true); bErr != nil {
+			metrics.RedisReconcileErrorsTotal.Inc()
 			return action, bErr
 		} else if repaired {
 			metrics.RedisReconciledTotal.WithLabelValues("bytes_reconciled").Inc()
@@ -1928,18 +1963,57 @@ func (b *RedisBuffer) Dequeue(ctx context.Context) (*Message, error) {
 		xMsg := streams[0].Messages[0]
 		msg, hydrateErr := b.hydrateDequeuedEntry(ctx, xMsg)
 		if hydrateErr != nil {
-			// Corrupt/missing payload was handled; move on to next entry.
-			continue
+			if errors.Is(hydrateErr, errCorruptStreamEntry) {
+				// Corrupt/missing payload was handled; move on to next entry.
+				continue
+			}
+			return nil, hydrateErr
 		}
 		return msg, nil
 	}
+}
+
+// repairPartialStreamMeta atomically reconstructs missing metadata for a live stream entry
+// whose payload exists (partial ready enqueue reaching consumer Dequeue/XAUTOCLAIM before
+// producer retry or periodic Reconcile). reconcileEntryScript atomically invalidates any active
+// tainted byte sweep generation so no double-count can be committed, and reconcileBytes(ctx, true)
+// immediately restores exact ground-truth byte counters before returning the message to the caller.
+func (b *RedisBuffer) repairPartialStreamMeta(ctx context.Context, streamID, msgID string) (string, error) {
+	action, recErr := reconcileEntryScript.Run(ctx, b.client,
+		[]string{b.keys.stream, b.keys.delayed, b.keys.dlq, b.keys.payloads, b.keys.meta, b.keys.bytes},
+		b.group, msgID, (2 * b.claimMinIdle).Milliseconds(), time.Now().UTC().UnixMilli(), streamID, "",
+	).Text()
+	if recErr != nil {
+		metrics.RedisReconcileErrorsTotal.Inc()
+		return "", fmt.Errorf("reconcile partial ready enqueue for %s: %w", msgID, recErr)
+	}
+	if action != "" && action != "ok" {
+		metrics.RedisReconciledTotal.WithLabelValues(action).Inc()
+		log.Printf("[WARN] Redis consumer recovered partial ready enqueue msg_id=%s stream_id=%s action=%s", msgID, streamID, action)
+	}
+	if action != "" && action != "ok" &&
+		action != "orphan_payload_deleted" &&
+		action != "orphan_stream_deleted" &&
+		action != "orphan_delayed_deleted" &&
+		action != "orphan_dlq_deleted" {
+		if repaired, bErr := b.reconcileBytes(ctx, true); bErr != nil {
+			metrics.RedisReconcileErrorsTotal.Inc()
+			return "", fmt.Errorf("reconcile bytes after consumer partial enqueue recovery for %s: %w", msgID, bErr)
+		} else if repaired {
+			metrics.RedisReconciledTotal.WithLabelValues("bytes_reconciled").Inc()
+		}
+	}
+	if action == "partial_enqueue_repaired" || action == "ok" || action == "bucket_repaired" || action == "pointer_repaired" {
+		return b.client.HGet(ctx, b.keys.meta, msgID).Result()
+	}
+	return "", redis.Nil
 }
 
 func (b *RedisBuffer) hydrateDequeuedEntry(ctx context.Context, xMsg redis.XMessage) (*Message, error) {
 	msgID, _ := xMsg.Values["id"].(string)
 	if msgID == "" {
 		b.handleCorruptStreamEntry(ctx, xMsg.ID, "", "missing id field in stream entry")
-		return nil, fmt.Errorf("corrupt stream entry %s: missing id", xMsg.ID)
+		return nil, fmt.Errorf("%w: missing id in stream entry %s", errCorruptStreamEntry, xMsg.ID)
 	}
 
 	// Register ACTIVE_IN_FLIGHT lease BEFORE fetching/unmarshaling large payloads (up to 25 MiB)
@@ -1962,35 +2036,30 @@ func (b *RedisBuffer) hydrateDequeuedEntry(ctx context.Context, xMsg redis.XMess
 	payloadStr, pErr := payloadCmd.Result()
 	metaStr, mErr := metaCmd.Result()
 	if pErr == nil && payloadStr != "" && (errors.Is(mErr, redis.Nil) || metaStr == "") {
-		// Partial ready enqueue reached Dequeue() before Reconcile() or producer retry:
-		// payload and live stream entry are intact, so reconstruct metadata atomically instead of dropping!
-		action, recErr := reconcileEntryScript.Run(ctx, b.client,
-			[]string{b.keys.stream, b.keys.delayed, b.keys.dlq, b.keys.payloads, b.keys.meta, b.keys.bytes},
-			b.group, msgID, (2 * b.claimMinIdle).Milliseconds(), time.Now().UTC().UnixMilli(), xMsg.ID, "",
-		).Text()
-		if recErr == nil && action == "partial_enqueue_repaired" {
-			metrics.RedisReconciledTotal.WithLabelValues(action).Inc()
-			log.Printf("[WARN] Redis Dequeue reconstructed missing metadata for partial ready enqueue msg_id=%s stream_id=%s", msgID, xMsg.ID)
-			metaStr, mErr = b.client.HGet(ctx, b.keys.meta, msgID).Result()
+		repairedMeta, repErr := b.repairPartialStreamMeta(ctx, xMsg.ID, msgID)
+		if repErr != nil && !errors.Is(repErr, redis.Nil) {
+			b.removeLease(xMsg.ID, msgID)
+			return nil, repErr
 		}
+		metaStr, mErr = repairedMeta, repErr
 	}
 	if pErr != nil || mErr != nil || payloadStr == "" || metaStr == "" {
 		b.removeLease(xMsg.ID, msgID)
 		b.handleCorruptStreamEntry(ctx, xMsg.ID, msgID, "missing payload or metadata hash entry")
-		return nil, fmt.Errorf("missing payload/meta for stream id %s (msg %s)", xMsg.ID, msgID)
+		return nil, fmt.Errorf("%w: missing payload/meta for stream id %s (msg %s)", errCorruptStreamEntry, xMsg.ID, msgID)
 	}
 
 	var content redisContentPayload
 	if err := json.Unmarshal([]byte(payloadStr), &content); err != nil {
 		b.removeLease(xMsg.ID, msgID)
 		b.handleCorruptStreamEntry(ctx, xMsg.ID, msgID, fmt.Sprintf("invalid content json: %v", err))
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errCorruptStreamEntry, err)
 	}
 	var meta redisMessageMeta
 	if err := json.Unmarshal([]byte(metaStr), &meta); err != nil {
 		b.removeLease(xMsg.ID, msgID)
 		b.handleCorruptStreamEntry(ctx, xMsg.ID, msgID, fmt.Sprintf("invalid meta json: %v", err))
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errCorruptStreamEntry, err)
 	}
 
 	msg := &Message{
@@ -2654,67 +2723,145 @@ func (b *RedisBuffer) Reconcile(ctx context.Context) (map[string]int, error) {
 
 const redisReconcileBytesChunkSize = 64
 
+// splitHScanIDBatches extracts field names (message IDs) from a Redis HSCAN reply and splits
+// them into batches of at most maxBatchSize IDs. Redis treats HSCAN COUNT strictly as a hint
+// (and returns all elements at once for listpack-encoded hashes), so this Go-side splitter
+// enforces the hard O(64) per-Lua-call bound independently of Redis page sizes.
+func splitHScanIDBatches(pairs []string, maxBatchSize int) [][]string {
+	if maxBatchSize <= 0 {
+		maxBatchSize = redisReconcileBytesChunkSize
+	}
+	totalIDs := len(pairs) / 2
+	if totalIDs == 0 {
+		return nil
+	}
+	batches := make([][]string, 0, (totalIDs+maxBatchSize-1)/maxBatchSize)
+	for start := 0; start < totalIDs; start += maxBatchSize {
+		end := start + maxBatchSize
+		if end > totalIDs {
+			end = totalIDs
+		}
+		batch := make([]string, 0, end-start)
+		for idx := start; idx < end; idx++ {
+			batch = append(batch, pairs[idx*2])
+		}
+		batches = append(batches, batch)
+	}
+	return batches
+}
+
 // reconcileBytes performs a bounded O(chunkSize) generation-tagged sweep across {tag}:meta
 // coordinated with the write barrier in all mutating Lua scripts so concurrent Enqueue/Dequeue/
 // Ack/Nack operations never stall for O(N) Lua execution while yielding exact ground-truth totals.
 func (b *RedisBuffer) reconcileBytes(ctx context.Context, force bool) (bool, error) {
-	forceArg := "0"
-	if force {
-		forceArg = "1"
-	}
-	gen, err := reconcileBytesScript.Run(ctx, b.client,
-		[]string{b.keys.meta, b.keys.bytes},
-		"start", time.Now().UTC().UnixMilli(), forceArg,
-	).Int64()
-	if err != nil {
-		return false, err
-	}
-	if gen < 0 {
-		// Another peer instance is actively running a fresh byte sweep.
-		return false, nil
+	return b.reconcileBytesWithHooks(ctx, force, nil, nil)
+}
+
+// reconcileBytesWithHooks runs the chunked generation-tagged byte sweep with optional scan and
+// per-chunk observation hooks used by adversarial tests and benchmarks while exercising the exact
+// production batch-splitting and Lua execution code path.
+func (b *RedisBuffer) reconcileBytesWithHooks(
+	ctx context.Context,
+	force bool,
+	scanFn func(ctx context.Context, cursor uint64, count int64) ([]string, uint64, error),
+	onChunk func(batchLen int, dur time.Duration),
+) (bool, error) {
+	b.reconcileBytesMu.Lock()
+	defer b.reconcileBytesMu.Unlock()
+
+	if scanFn == nil {
+		scanFn = func(ctx context.Context, cursor uint64, count int64) ([]string, uint64, error) {
+			return b.client.HScan(ctx, b.keys.meta, cursor, "*", count).Result()
+		}
 	}
 
-	var cursor uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		pairs, nextCursor, err := b.client.HScan(ctx, b.keys.meta, cursor, "*", redisReconcileBytesChunkSize).Result()
+	forceArg := "0"
+	maxAttempts := 1
+	if force {
+		forceArg = "1"
+		maxAttempts = 3
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		gen, err := reconcileBytesScript.Run(ctx, b.client,
+			[]string{b.keys.meta, b.keys.bytes},
+			"start", time.Now().UTC().UnixMilli(), forceArg,
+		).Int64()
 		if err != nil {
 			return false, err
 		}
-		if len(pairs) > 0 {
-			args := make([]any, 0, 2+len(pairs)/2)
-			args = append(args, "chunk", gen)
-			for i := 0; i < len(pairs); i += 2 {
-				args = append(args, pairs[i])
+		if gen < 0 {
+			// Another peer instance is actively running a fresh byte sweep.
+			return false, nil
+		}
+
+		superseded := false
+		var cursor uint64
+		for {
+			if err := ctx.Err(); err != nil {
+				return false, err
 			}
-			swept, cErr := reconcileBytesScript.Run(ctx, b.client,
-				[]string{b.keys.meta, b.keys.bytes},
-				args...,
-			).Int64()
-			if cErr != nil {
-				return false, cErr
+			pairs, nextCursor, err := scanFn(ctx, cursor, redisReconcileBytesChunkSize)
+			if err != nil {
+				return false, err
 			}
-			if swept < 0 {
-				// Cleanly superseded by a newer reconciler generation.
+			for _, batch := range splitHScanIDBatches(pairs, redisReconcileBytesChunkSize) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				args := make([]any, 0, 2+len(batch))
+				args = append(args, "chunk", gen)
+				for _, id := range batch {
+					args = append(args, id)
+				}
+				c0 := time.Now()
+				swept, cErr := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					args...,
+				).Int64()
+				if onChunk != nil {
+					onChunk(len(batch), time.Since(c0))
+				}
+				if cErr != nil {
+					return false, cErr
+				}
+				if swept < 0 {
+					superseded = true
+					break
+				}
+			}
+			if superseded {
+				break
+			}
+			cursor = nextCursor
+			if cursor == 0 {
+				break
+			}
+		}
+		if superseded {
+			if !force {
 				return false, nil
 			}
+			continue
 		}
-		cursor = nextCursor
-		if cursor == 0 {
-			break
+
+		repaired, err := reconcileBytesScript.Run(ctx, b.client,
+			[]string{b.keys.meta, b.keys.bytes},
+			"finish", gen,
+		).Int64()
+		if err != nil {
+			return false, err
 		}
+		if repaired < 0 {
+			if !force {
+				return false, nil
+			}
+			continue
+		}
+		return repaired == 1, nil
 	}
 
-	repaired, err := reconcileBytesScript.Run(ctx, b.client,
-		[]string{b.keys.meta, b.keys.bytes},
-		"finish", gen,
-	).Int64()
-	if err != nil {
-		return false, err
-	}
-	return repaired == 1, nil
+	return false, fmt.Errorf("byte reconciliation superseded after %d forced attempts", maxAttempts)
 }
 
 // ── Background Maintenance Loop ───────────────────────────────────────────────
@@ -3052,8 +3199,21 @@ func (b *RedisBuffer) runAutoClaimCycle(cursor string) string {
 		}
 
 		// Inspect metadata first so capacity-parked entries bypass MaxDeliveries poison-pill DLQ.
+		// If a partial ready enqueue reached XAUTOCLAIM with payload intact but missing meta,
+		// recover metadata + exact bytes atomically instead of discarding a valid message.
 		rawMeta, mErr := b.client.HGet(ctx, b.keys.meta, msgID).Result()
-		if mErr != nil || rawMeta == "" {
+		if errors.Is(mErr, redis.Nil) || (mErr == nil && rawMeta == "") {
+			if hasPayload, pErr := b.client.HExists(ctx, b.keys.payloads, msgID).Result(); pErr == nil && hasPayload {
+				rawMeta, mErr = b.repairPartialStreamMeta(ctx, xMsg.ID, msgID)
+			}
+		}
+		if mErr != nil {
+			if errors.Is(mErr, redis.Nil) {
+				b.handleCorruptStreamEntry(ctx, xMsg.ID, msgID, "missing metadata for claimed entry")
+			}
+			continue
+		}
+		if rawMeta == "" {
 			b.handleCorruptStreamEntry(ctx, xMsg.ID, msgID, "missing metadata for claimed entry")
 			continue
 		}

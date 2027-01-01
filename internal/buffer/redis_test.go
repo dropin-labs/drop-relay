@@ -1993,13 +1993,20 @@ func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T
 			ID: msg3.ID, From: msg3.From, To: msg3.To, Subject: msg3.Subject, Text: msg3.Text, EnqueuedAt: time.Now().UTC(),
 		})
 		_ = b.client.HSet(ctx, b.keys.payloads, msg3.ID, string(raw3)).Err()
-		_, _ = b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.stream, Values: map[string]any{"id": msg3.ID}}).Result()
+		sid3, _ := b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.stream, Values: map[string]any{"id": msg3.ID}}).Result()
 		got3, err := b.Dequeue(ctx)
-		if err != nil || got3.ID != msg3.ID || len(got3.Text) != 256 {
+		if err != nil || got3.ID != msg3.ID || got3.AckToken != sid3 || len(got3.Text) != 256 {
 			t.Fatalf("Dequeue on partial ready enqueue must reconstruct meta & deliver, got %+v err=%v", got3, err)
+		}
+		// Verify exact stream bytes BEFORE Ack()!
+		if gotB3 := getRedisBucketBytes(t, b, "stream"); gotB3 != int64(len(raw3)) {
+			t.Fatalf("expected stream bytes=%d BEFORE Ack after consumer recovery, got %d", len(raw3), gotB3)
 		}
 		if err := b.Ack(ctx, got3.ReceiptID()); err != nil {
 			t.Fatalf("Ack msg3: %v", err)
+		}
+		if gotB3After := getRedisBucketBytes(t, b, "stream"); gotB3After != 0 {
+			t.Fatalf("expected stream bytes=0 after Ack msg3, got %d", gotB3After)
 		}
 
 		// 1D. Partial scheduled enqueue (HSET payloads + ZADD delayed, crashed BEFORE HSET meta):
@@ -2038,7 +2045,268 @@ func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T
 		if err != nil || got4.ID != msg4.ID || len(got4.Text) != 300 {
 			t.Fatalf("Dequeue recovered scheduled msg4: %+v err=%v", got4, err)
 		}
-		_ = b.Ack(ctx, got4.ReceiptID())
+		if err := b.Ack(ctx, got4.ReceiptID()); err != nil {
+			t.Fatalf("Ack msg4: %v", err)
+		}
+	})
+
+	// ── Rev 4 Blocker 1: Consumer-Side Partial Enqueue Recovery & Byte-Accounting Generation Invariant ──
+	t.Run("consumer_partial_enqueue_byte_accounting", func(t *testing.T) {
+		t.Run("no_active_sweep", func(t *testing.T) {
+			b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "cons_nosweep"), RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+
+			// Seed an in-flight baseline message so stream bytes > 0 and next Dequeue hits our partial entry directly.
+			seedMsg := sampleTestMsg("seed_nosweep", 400)
+			if err := b.Enqueue(ctx, seedMsg); err != nil {
+				t.Fatalf("Enqueue seed: %v", err)
+			}
+			seedMeta := readMeta(t, b, seedMsg.ID)
+			gotSeed, err := b.Dequeue(ctx)
+			if err != nil || gotSeed.ID != seedMsg.ID {
+				t.Fatalf("Dequeue seed: msg=%+v err=%v", gotSeed, err)
+			}
+
+			// Ensure no sweep is active.
+			if inProg, _ := b.client.HGet(ctx, b.keys.bytes, "recon_in_progress").Result(); inProg == "1" {
+				t.Fatalf("expected no active sweep, got recon_in_progress=1")
+			}
+
+			// Simulate partial ready enqueue: payload + XADD succeeded, crashed BEFORE HSET meta and incr_bytes.
+			partialMsg := sampleTestMsg("msg_cons_nosweep", 512)
+			rawPartial, _ := json.Marshal(&redisContentPayload{
+				ID: partialMsg.ID, From: partialMsg.From, To: partialMsg.To,
+				Subject: partialMsg.Subject, Text: partialMsg.Text, EnqueuedAt: time.Now().UTC(),
+			})
+			partialLen := int64(len(rawPartial))
+			_ = b.client.HSet(ctx, b.keys.payloads, partialMsg.ID, string(rawPartial)).Err()
+			partialSid, err := b.client.XAdd(ctx, &redis.XAddArgs{
+				Stream: b.keys.stream,
+				Values: map[string]any{"id": partialMsg.ID},
+			}).Result()
+			if err != nil {
+				t.Fatalf("XAdd partial: %v", err)
+			}
+			// Pre-condition: stream bytes are understated (only seedMeta.PayloadBytes).
+			if preB := getRedisBucketBytes(t, b, "stream"); preB != seedMeta.PayloadBytes {
+				t.Fatalf("pre-condition mismatch: stream bytes=%d want=%d", preB, seedMeta.PayloadBytes)
+			}
+
+			// Recover through Dequeue() and verify EXACT stream bytes BEFORE acknowledging!
+			gotPartial, err := b.Dequeue(ctx)
+			if err != nil || gotPartial.ID != partialMsg.ID || gotPartial.AckToken != partialSid || len(gotPartial.Text) != 512 {
+				t.Fatalf("Dequeue partial failed: msg=%+v err=%v", gotPartial, err)
+			}
+			mPartial := readMeta(t, b, partialMsg.ID)
+			if mPartial.Bucket != "stream" || mPartial.StreamID != partialSid || mPartial.PayloadBytes != partialLen {
+				t.Fatalf("unexpected reconstructed meta: %+v", mPartial)
+			}
+			wantStreamBytes := seedMeta.PayloadBytes + partialLen
+			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != wantStreamBytes {
+				t.Fatalf("stream bytes BEFORE Ack mismatch (no active sweep): got=%d want=%d", gotB, wantStreamBytes)
+			}
+
+			// Acknowledge partial message -> stream bytes drop cleanly to seedMeta.PayloadBytes.
+			if err := b.Ack(ctx, gotPartial.ReceiptID()); err != nil {
+				t.Fatalf("Ack partial: %v", err)
+			}
+			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != seedMeta.PayloadBytes {
+				t.Fatalf("stream bytes after Ack partial: got=%d want=%d", gotB, seedMeta.PayloadBytes)
+			}
+			if err := b.Ack(ctx, gotSeed.ReceiptID()); err != nil {
+				t.Fatalf("Ack seed: %v", err)
+			}
+			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 0 {
+				t.Fatalf("stream bytes after Ack all: got=%d want=0", gotB)
+			}
+			if drifted, err := b.reconcileBytes(ctx, true); err != nil || drifted {
+				t.Fatalf("expected zero drift after recovery+Ack: drifted=%v err=%v", drifted, err)
+			}
+		})
+
+		t.Run("active_sweep_post_barrier_add_no_double_count", func(t *testing.T) {
+			b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "cons_active"), RedisBufferOptions{
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+
+			// Seed an in-flight baseline message so stream bytes > 0 and next Dequeue reads our partial entry.
+			seedMsg := sampleTestMsg("seed_active", 350)
+			if err := b.Enqueue(ctx, seedMsg); err != nil {
+				t.Fatalf("Enqueue seed: %v", err)
+			}
+			seedMeta := readMeta(t, b, seedMsg.ID)
+			gotSeed, err := b.Dequeue(ctx)
+			if err != nil || gotSeed.ID != seedMsg.ID {
+				t.Fatalf("Dequeue seed: msg=%+v err=%v", gotSeed, err)
+			}
+
+			// 1. Start an active byte reconciliation sweep (generation g) and sweep seed_active.
+			activeGen, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"start", time.Now().UTC().UnixMilli(), "1",
+			).Int64()
+			if err != nil || activeGen <= 0 {
+				t.Fatalf("start active sweep: gen=%d err=%v", activeGen, err)
+			}
+			if swept, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"chunk", activeGen, seedMsg.ID,
+			).Int64(); err != nil || swept != 1 {
+				t.Fatalf("sweep seed_active in activeGen=%d: swept=%d err=%v", activeGen, swept, err)
+			}
+
+			// 2. Simulate the exact Blocker 1 enqueue failure during activeGen:
+			//    HSET payloads -> XADD stream -> barrier_add (HINCRBY acc_stream +P) -> CRASH before HSET meta & incr_bytes!
+			partialMsg := sampleTestMsg("msg_cons_active", 640)
+			rawPartial, _ := json.Marshal(&redisContentPayload{
+				ID: partialMsg.ID, From: partialMsg.From, To: partialMsg.To,
+				Subject: partialMsg.Subject, Text: partialMsg.Text, EnqueuedAt: time.Now().UTC(),
+			})
+			partialLen := int64(len(rawPartial))
+			_ = b.client.HSet(ctx, b.keys.payloads, partialMsg.ID, string(rawPartial)).Err()
+			partialSid, err := b.client.XAdd(ctx, &redis.XAddArgs{
+				Stream: b.keys.stream,
+				Values: map[string]any{"id": partialMsg.ID},
+			}).Result()
+			if err != nil {
+				t.Fatalf("XAdd partial: %v", err)
+			}
+			// Inject the exact barrier_add side effect into acc_stream for activeGen!
+			if err := b.client.HIncrBy(ctx, b.keys.bytes, "acc_stream", partialLen).Err(); err != nil {
+				t.Fatalf("inject barrier_add acc_stream: %v", err)
+			}
+			// Pre-conditions: meta missing, ordinary stream counter understated (seed only),
+			// activeGen accumulator already contains seed + partialLen.
+			if accPre, _ := b.client.HGet(ctx, b.keys.bytes, "acc_stream").Int64(); accPre != seedMeta.PayloadBytes+partialLen {
+				t.Fatalf("pre-condition acc_stream mismatch: got=%d want=%d", accPre, seedMeta.PayloadBytes+partialLen)
+			}
+			if preB := getRedisBucketBytes(t, b, "stream"); preB != seedMeta.PayloadBytes {
+				t.Fatalf("pre-condition stream bytes mismatch: got=%d want=%d", preB, seedMeta.PayloadBytes)
+			}
+
+			// 3. Consumer recovers through Dequeue(): must invalidate tainted activeGen, reconstruct meta
+			//    WITHOUT a second barrier_add, run a clean forced sweep, and establish EXACT stream bytes!
+			gotPartial, err := b.Dequeue(ctx)
+			if err != nil || gotPartial.ID != partialMsg.ID || gotPartial.AckToken != partialSid || len(gotPartial.Text) != 640 {
+				t.Fatalf("Dequeue partial during active sweep failed: msg=%+v err=%v", gotPartial, err)
+			}
+			wantStreamBytes := seedMeta.PayloadBytes + partialLen
+			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != wantStreamBytes {
+				t.Fatalf("stream bytes BEFORE Ack mismatch (active sweep): got=%d want=%d (understated=%d, doubleCount=%d)",
+					gotB, wantStreamBytes, seedMeta.PayloadBytes, seedMeta.PayloadBytes+2*partialLen)
+			}
+
+			// 4. Prove the old tainted sweep (activeGen) CANNOT advance or commit its tainted accumulator!
+			if oldChunk, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"chunk", activeGen, partialMsg.ID,
+			).Int64(); err != nil || oldChunk != -1 {
+				t.Fatalf("expected old tainted sweep chunk(gen=%d) to return -1 (superseded), got %d err=%v", activeGen, oldChunk, err)
+			}
+			if oldFinish, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"finish", activeGen,
+			).Int64(); err != nil || oldFinish != -1 {
+				t.Fatalf("expected old tainted sweep finish(gen=%d) to return -1 (superseded), got %d err=%v", activeGen, oldFinish, err)
+			}
+			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != wantStreamBytes {
+				t.Fatalf("stream bytes altered by superseded sweep: got=%d want=%d", gotB, wantStreamBytes)
+			}
+
+			// 5. Acknowledge both entries -> exact 0 bytes and zero drift on independent sweep.
+			if err := b.Ack(ctx, gotPartial.ReceiptID()); err != nil {
+				t.Fatalf("Ack partial: %v", err)
+			}
+			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != seedMeta.PayloadBytes {
+				t.Fatalf("stream bytes after Ack partial: got=%d want=%d", gotB, seedMeta.PayloadBytes)
+			}
+			if err := b.Ack(ctx, gotSeed.ReceiptID()); err != nil {
+				t.Fatalf("Ack seed: %v", err)
+			}
+			if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 0 {
+				t.Fatalf("stream bytes after Ack all: got=%d want=0", gotB)
+			}
+			if drifted, err := b.reconcileBytes(ctx, true); err != nil || drifted {
+				t.Fatalf("expected zero drift after active-sweep recovery+Ack: drifted=%v err=%v", drifted, err)
+			}
+		})
+
+		t.Run("active_sweep_xautoclaim_peer_recovery", func(t *testing.T) {
+			ns := uniqueTestNamespace(t, "cons_autoclaim")
+			b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+				ClaimMinIdle:    120 * time.Millisecond,
+				PromoteInterval: 10 * time.Minute,
+			})
+			b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+				ClaimMinIdle:    120 * time.Millisecond,
+				PromoteInterval: 10 * time.Minute,
+			})
+
+			// Start active sweep on shared namespace.
+			activeGen, err := reconcileBytesScript.Run(ctx, b1.client,
+				[]string{b1.keys.meta, b1.keys.bytes},
+				"start", time.Now().UTC().UnixMilli(), "1",
+			).Int64()
+			if err != nil || activeGen <= 0 {
+				t.Fatalf("start sweep: gen=%d err=%v", activeGen, err)
+			}
+
+			// Simulate partial ready enqueue after barrier_add (no meta), already read by a crashed peer into PEL.
+			pMsg := sampleTestMsg("msg_autoclaim_partial", 480)
+			rawP, _ := json.Marshal(&redisContentPayload{
+				ID: pMsg.ID, From: pMsg.From, To: pMsg.To,
+				Subject: pMsg.Subject, Text: pMsg.Text, EnqueuedAt: time.Now().UTC(),
+			})
+			pLen := int64(len(rawP))
+			_ = b1.client.HSet(ctx, b1.keys.payloads, pMsg.ID, string(rawP)).Err()
+			pSid, err := b1.client.XAdd(ctx, &redis.XAddArgs{
+				Stream: b1.keys.stream,
+				Values: map[string]any{"id": pMsg.ID},
+			}).Result()
+			if err != nil {
+				t.Fatalf("XAdd: %v", err)
+			}
+			_ = b1.client.HIncrBy(ctx, b1.keys.bytes, "acc_stream", pLen).Err()
+			// Dead consumer claims entry in PEL via raw XREADGROUP and dies before reconstructing meta.
+			if _, err := b1.client.XReadGroup(ctx, &redis.XReadGroupArgs{
+				Group:    b1.group,
+				Consumer: "crashed_consumer_before_meta",
+				Streams:  []string{b1.keys.stream, ">"},
+				Count:    1,
+			}).Result(); err != nil {
+				t.Fatalf("raw XReadGroup: %v", err)
+			}
+			// Close b1 so b1's background maintenanceLoop does not race b2 to claim the entry.
+			_ = b1.Close()
+
+			time.Sleep(180 * time.Millisecond)
+			b2.runAutoClaimCycle("0-0")
+
+			dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			got, err := b2.Dequeue(dCtx)
+			if err != nil || got.ID != pMsg.ID || got.AckToken != pSid || len(got.Text) != 480 {
+				t.Fatalf("expected b2 XAUTOCLAIM recovery of partial ready enqueue, got %+v err=%v", got, err)
+			}
+			if gotB := getRedisBucketBytes(t, b2, "stream"); gotB != pLen {
+				t.Fatalf("expected exact stream bytes=%d after XAUTOCLAIM recovery, got %d", pLen, gotB)
+			}
+			if oldFinish, err := reconcileBytesScript.Run(ctx, b2.client,
+				[]string{b2.keys.meta, b2.keys.bytes},
+				"finish", activeGen,
+			).Int64(); err != nil || oldFinish != -1 {
+				t.Fatalf("expected tainted activeGen=%d to be invalidated (-1), got %d err=%v", activeGen, oldFinish, err)
+			}
+			if err := b2.Ack(ctx, got.ReceiptID()); err != nil {
+				t.Fatalf("Ack reclaimed partial: %v", err)
+			}
+			if gotB := getRedisBucketBytes(t, b2, "stream"); gotB != 0 {
+				t.Fatalf("expected stream bytes=0 after Ack, got %d", gotB)
+			}
+		})
 	})
 
 	// ── Rev 3 Finding 2: Reachable Scheduled Enqueue Prefixes vs. Intentional Cancellation ──
@@ -3169,40 +3437,41 @@ func TestRedisBuffer_DesignAmendment_MaxCardinality31KBenchmark(t *testing.T) {
 		}
 	}()
 
-	// Time the full 31,000-entry chunked reconciliation AND measure individual chunk latencies.
-	sweepStart := time.Now()
-	gen, err := reconcileBytesScript.Run(ctx, b.client, []string{b.keys.meta, b.keys.bytes}, "start", time.Now().UTC().UnixMilli(), "1").Int64()
-	if err != nil || gen <= 0 {
-		t.Fatalf("start 31K sweep: gen=%d err=%v", gen, err)
-	}
+	// Time the full 31,000-entry chunked reconciliation using the exact production reconcileBytesWithHooks
+	// path (enforcing Go's second-stage <=64 ID split + Lua's hard 64-ID guard).
 	var chunkLats []time.Duration
-	var cursor uint64
-	for {
-		pairs, nextCursor, sErr := b.client.HScan(ctx, b.keys.meta, cursor, "*", redisReconcileBytesChunkSize).Result()
-		if sErr != nil {
-			t.Fatalf("HScan 31K: %v", sErr)
-		}
-		if len(pairs) > 0 {
-			args := make([]any, 0, 2+len(pairs)/2)
-			args = append(args, "chunk", gen)
-			for i := 0; i < len(pairs); i += 2 {
-				args = append(args, pairs[i])
+	maxBatchSeen := 0
+	oversizedScanPages := 0
+	maxScanPageIDs := 0
+	sweepStart := time.Now()
+	repaired, err := b.reconcileBytesWithHooks(ctx, true,
+		func(ctx context.Context, cursor uint64, count int64) ([]string, uint64, error) {
+			pairs, next, sErr := b.client.HScan(ctx, b.keys.meta, cursor, "*", count).Result()
+			pageIDs := len(pairs) / 2
+			if pageIDs > maxScanPageIDs {
+				maxScanPageIDs = pageIDs
 			}
-			c0 := time.Now()
-			if _, cErr := reconcileBytesScript.Run(ctx, b.client, []string{b.keys.meta, b.keys.bytes}, args...).Int64(); cErr != nil {
-				t.Fatalf("chunk 31K: %v", cErr)
+			if pageIDs > redisReconcileBytesChunkSize {
+				oversizedScanPages++
 			}
-			chunkLats = append(chunkLats, time.Since(c0))
-		}
-		cursor = nextCursor
-		if cursor == 0 {
-			break
-		}
-	}
-	repaired, err := reconcileBytesScript.Run(ctx, b.client, []string{b.keys.meta, b.keys.bytes}, "finish", gen).Int64()
+			return pairs, next, sErr
+		},
+		func(batchLen int, dur time.Duration) {
+			if batchLen > redisReconcileBytesChunkSize {
+				t.Errorf("Lua chunk received %d IDs, exceeding hard limit %d", batchLen, redisReconcileBytesChunkSize)
+			}
+			if batchLen > maxBatchSeen {
+				maxBatchSeen = batchLen
+			}
+			chunkLats = append(chunkLats, dur)
+		},
+	)
 	sweepElapsed := time.Since(sweepStart)
-	if err != nil || repaired != 1 {
-		t.Fatalf("finish 31K sweep: repaired=%d err=%v", repaired, err)
+	if err != nil || !repaired {
+		t.Fatalf("31K chunked sweep failed: repaired=%v err=%v", repaired, err)
+	}
+	if maxBatchSeen > redisReconcileBytesChunkSize {
+		t.Fatalf("observed Lua batch >64 IDs: %d", maxBatchSeen)
 	}
 
 	close(stopTraffic)
@@ -3233,7 +3502,8 @@ func TestRedisBuffer_DesignAmendment_MaxCardinality31KBenchmark(t *testing.T) {
 	}
 
 	t.Logf("=== Script #12 Design Amendment Benchmark (N=31,000 meta entries + concurrent 10KB traffic) ===")
-	t.Logf("Total sweep duration: %v across %d chunks (chunkSize=%d)", sweepElapsed, len(chunkLats), redisReconcileBytesChunkSize)
+	t.Logf("Total sweep duration: %v across %d Lua chunks (hardCap=%d, maxLuaBatch=%d, oversizedHScanPages=%d, maxHScanPageIDs=%d)",
+		sweepElapsed, len(chunkLats), redisReconcileBytesChunkSize, maxBatchSeen, oversizedScanPages, maxScanPageIDs)
 	t.Logf("Per-chunk Lua latency:  p50=%v  p95=%v  p99=%v  max=%v", pct(chunkLats, 50), pct(chunkLats, 95), pct(chunkLats, 99), pct(chunkLats, 100))
 	t.Logf("Concurrent Enqueue (%d ops):     p50=%v  p95=%v  p99=%v  max=%v", len(enqLats), pct(enqLats, 50), pct(enqLats, 95), pct(enqLats, 99), pct(enqLats, 100))
 	t.Logf("Concurrent Dequeue+Ack (%d ops): p50=%v  p95=%v  p99=%v  max=%v", len(deqLats), pct(deqLats, 50), pct(deqLats, 95), pct(deqLats, 99), pct(deqLats, 100))
@@ -3247,6 +3517,250 @@ func TestRedisBuffer_DesignAmendment_MaxCardinality31KBenchmark(t *testing.T) {
 	if driftedAfter {
 		t.Fatalf("expected ZERO byte drift after 31K concurrent write-barrier sweep!")
 	}
+}
+
+// TestSplitHScanIDBatches_EnforcesHard64IDLimit is a unit test (no Redis required) proving
+// Go's second-stage splitter always caps batches at <=64 IDs regardless of HSCAN page size.
+func TestSplitHScanIDBatches_EnforcesHard64IDLimit(t *testing.T) {
+	if got := splitHScanIDBatches(nil, redisReconcileBytesChunkSize); got != nil {
+		t.Fatalf("expected nil for empty input, got %v", got)
+	}
+
+	makePairs := func(n int) []string {
+		p := make([]string, 0, n*2)
+		for i := 0; i < n; i++ {
+			p = append(p, fmt.Sprintf("id_%04d", i), "{}")
+		}
+		return p
+	}
+
+	cases := []struct {
+		total int
+		want  []int
+	}{
+		{1, []int{1}},
+		{64, []int{64}},
+		{65, []int{64, 1}},
+		{128, []int{64, 64}},
+		{210, []int{64, 64, 64, 18}},
+	}
+	for _, tc := range cases {
+		batches := splitHScanIDBatches(makePairs(tc.total), redisReconcileBytesChunkSize)
+		if len(batches) != len(tc.want) {
+			t.Fatalf("total=%d: got %d batches, want %d", tc.total, len(batches), len(tc.want))
+		}
+		seen := 0
+		for i, batch := range batches {
+			if len(batch) > redisReconcileBytesChunkSize {
+				t.Fatalf("total=%d batch %d exceeded hard 64-ID limit: len=%d", tc.total, i, len(batch))
+			}
+			if len(batch) != tc.want[i] {
+				t.Fatalf("total=%d batch %d len=%d want=%d", tc.total, i, len(batch), tc.want[i])
+			}
+			for _, id := range batch {
+				wantID := fmt.Sprintf("id_%04d", seen)
+				if id != wantID {
+					t.Fatalf("total=%d idx=%d got=%s want=%s", tc.total, seen, id, wantID)
+				}
+				seen++
+			}
+		}
+		if seen != tc.total {
+			t.Fatalf("total=%d: reconstructed %d IDs", tc.total, seen)
+		}
+	}
+}
+
+// TestRedisBuffer_ReconcileBytesHard64IDChunkBound_RT05h verifies Rev 4 Blocker 2 on live Redis 7:
+// 1. Deliberately supplies a single oversized HSCAN page (>64 IDs: all 210 entries at once) and
+//    proves Go splits it into <=64-ID batches so NO Lua invocation ever receives >64 IDs.
+// 2. Exercises real Redis HSCAN with oversized COUNT=500 and verifies <=64 IDs per Lua call.
+// 3. Invokes reconcileBytesScript directly with 65 IDs and proves Lua itself hard-rejects >64 IDs.
+func TestRedisBuffer_ReconcileBytesHard64IDChunkBound_RT05h(t *testing.T) {
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05h_chunkcap"), RedisBufferOptions{
+		ReadyCapacity:     1000,
+		ScheduledCapacity: 1000,
+		DLQMaxEntries:     1000,
+		ClaimMinIdle:      5 * time.Second,
+		PromoteInterval:   10 * time.Minute,
+	})
+
+	// Seed 210 real entries across all 3 buckets: 120 stream + 60 scheduled + 30 DLQ.
+	for i := 0; i < 120; i++ {
+		id := fmt.Sprintf("cap_stream_%03d", i)
+		if err := b.Enqueue(ctx, sampleTestMsg(id, 128+(i%32))); err != nil {
+			t.Fatalf("Enqueue stream %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("cap_sched_%03d", i)
+		sm := sampleTestMsg(id, 160+(i%32))
+		sm.SendAt = time.Now().UTC().Add(time.Hour)
+		if err := b.Enqueue(ctx, sm); err != nil {
+			t.Fatalf("Enqueue sched %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 30; i++ {
+		id := fmt.Sprintf("cap_dlq_%03d", i)
+		if err := b.Enqueue(ctx, sampleTestMsg(id, 192+(i%32))); err != nil {
+			t.Fatalf("Enqueue dlq %d: %v", i, err)
+		}
+		m, err := b.Dequeue(ctx)
+		if err != nil {
+			t.Fatalf("Dequeue dlq %d: %v", i, err)
+		}
+		if err := b.Nack(ctx, m.ReceiptID(), MarkPermanent(errors.New("550 perm"))); !IsPermanent(err) {
+			t.Fatalf("Nack dlq %d: expected permanent dead-letter error, got %v", i, err)
+		}
+	}
+	// Compute authoritative expected totals from live metadata (since Dequeue consumed first 30 stream entries into DLQ).
+	allMeta, err := b.client.HGetAll(ctx, b.keys.meta).Result()
+	if err != nil {
+		t.Fatalf("HGetAll meta: %v", err)
+	}
+	if len(allMeta) != 210 {
+		t.Fatalf("expected 210 meta entries, got %d", len(allMeta))
+	}
+	var wantStream, wantSched, wantDLQ int64
+	for _, raw := range allMeta {
+		var m redisMessageMeta
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatalf("unmarshal meta: %v", err)
+		}
+		switch m.Bucket {
+		case "stream":
+			wantStream += m.PayloadBytes
+		case "scheduled":
+			wantSched += m.PayloadBytes
+		case "dlq":
+			wantDLQ += m.PayloadBytes
+		}
+	}
+
+	// Subtest 1: Deliberate single oversized scan page returning ALL 210 IDs at once!
+	t.Run("single_oversized_210_id_page_split_to_64_cap", func(t *testing.T) {
+		_ = b.client.HSet(ctx, b.keys.bytes, "stream", "9999999", "scheduled", "0", "dlq", "12345").Err()
+
+		var scanCalls int
+		var batchSizes []int
+		repaired, err := b.reconcileBytesWithHooks(ctx, true,
+			func(ctx context.Context, cursor uint64, _ int64) ([]string, uint64, error) {
+				scanCalls++
+				// Return ALL 210 entries (420 strings) in ONE single scan page!
+				fullMap, err := b.client.HGetAll(ctx, b.keys.meta).Result()
+				if err != nil {
+					return nil, 0, err
+				}
+				pairs := make([]string, 0, len(fullMap)*2)
+				for k, v := range fullMap {
+					pairs = append(pairs, k, v)
+				}
+				return pairs, 0, nil
+			},
+			func(batchLen int, _ time.Duration) {
+				batchSizes = append(batchSizes, batchLen)
+			},
+		)
+		if err != nil {
+			t.Fatalf("reconcileBytesWithHooks failed: %v", err)
+		}
+		if !repaired {
+			t.Fatalf("expected repaired=true after corrupting bytes")
+		}
+		if scanCalls != 1 {
+			t.Fatalf("expected exactly 1 oversized scan page, got %d", scanCalls)
+		}
+		wantSizes := []int{64, 64, 64, 18}
+		if len(batchSizes) != len(wantSizes) {
+			t.Fatalf("expected %d Lua chunk calls (%v), got %d (%v)", len(wantSizes), wantSizes, len(batchSizes), batchSizes)
+		}
+		for i, sz := range batchSizes {
+			if sz > redisReconcileBytesChunkSize {
+				t.Fatalf("Lua chunk #%d received %d IDs, exceeding hard limit %d", i, sz, redisReconcileBytesChunkSize)
+			}
+			if sz != wantSizes[i] {
+				t.Fatalf("Lua chunk #%d size=%d want=%d (all=%v)", i, sz, wantSizes[i], batchSizes)
+			}
+		}
+		if got := getRedisBucketBytes(t, b, "stream"); got != wantStream {
+			t.Fatalf("stream bytes mismatch: got=%d want=%d", got, wantStream)
+		}
+		if got := getRedisBucketBytes(t, b, "scheduled"); got != wantSched {
+			t.Fatalf("scheduled bytes mismatch: got=%d want=%d", got, wantSched)
+		}
+		if got := getRedisBucketBytes(t, b, "dlq"); got != wantDLQ {
+			t.Fatalf("dlq bytes mismatch: got=%d want=%d", got, wantDLQ)
+		}
+	})
+
+	// Subtest 2: Live Redis HSCAN returning >64 IDs via COUNT 500 -> every Lua call still <=64!
+	t.Run("real_redis_oversized_hscan_count_500_capped_at_64", func(t *testing.T) {
+		_ = b.client.HSet(ctx, b.keys.bytes, "stream", "1", "scheduled", "2", "dlq", "3").Err()
+
+		sawOversizedRedisPage := false
+		maxBatchLen := 0
+		chunkCalls := 0
+		repaired, err := b.reconcileBytesWithHooks(ctx, true,
+			func(ctx context.Context, cursor uint64, _ int64) ([]string, uint64, error) {
+				pairs, next, sErr := b.client.HScan(ctx, b.keys.meta, cursor, "*", 500).Result()
+				if len(pairs)/2 > redisReconcileBytesChunkSize {
+					sawOversizedRedisPage = true
+				}
+				return pairs, next, sErr
+			},
+			func(batchLen int, _ time.Duration) {
+				chunkCalls++
+				if batchLen > maxBatchLen {
+					maxBatchLen = batchLen
+				}
+			},
+		)
+		if err != nil || !repaired {
+			t.Fatalf("oversized live HSCAN reconcile failed: repaired=%v err=%v", repaired, err)
+		}
+		if !sawOversizedRedisPage {
+			t.Fatalf("expected live Redis HSCAN COUNT 500 over 210 entries to return a page >64 IDs")
+		}
+		if maxBatchLen > redisReconcileBytesChunkSize {
+			t.Fatalf("Lua invocation exceeded hard 64-ID cap: maxBatchLen=%d", maxBatchLen)
+		}
+		if chunkCalls < 4 {
+			t.Fatalf("expected at least 4 Lua chunks for 210 entries, got %d", chunkCalls)
+		}
+		if getRedisBucketBytes(t, b, "stream") != wantStream ||
+			getRedisBucketBytes(t, b, "scheduled") != wantSched ||
+			getRedisBucketBytes(t, b, "dlq") != wantDLQ {
+			t.Fatalf("bucket byte totals mismatch after oversized live HSCAN")
+		}
+	})
+
+	// Subtest 3: Direct Lua invocation with 65 IDs MUST be hard-rejected inside Redis!
+	t.Run("lua_script_hard_rejects_65_ids", func(t *testing.T) {
+		gen, err := reconcileBytesScript.Run(ctx, b.client,
+			[]string{b.keys.meta, b.keys.bytes},
+			"start", time.Now().UTC().UnixMilli(), "1",
+		).Int64()
+		if err != nil || gen <= 0 {
+			t.Fatalf("start sweep: gen=%d err=%v", gen, err)
+		}
+		args := make([]any, 0, 2+65)
+		args = append(args, "chunk", gen)
+		for i := 0; i < 65; i++ {
+			args = append(args, fmt.Sprintf("cap_stream_%03d", i))
+		}
+		_, err = reconcileBytesScript.Run(ctx, b.client,
+			[]string{b.keys.meta, b.keys.bytes},
+			args...,
+		).Int64()
+		if err == nil || !strings.Contains(err.Error(), "exceeds hard 64-ID limit") {
+			t.Fatalf("expected Lua script to hard-reject 65 IDs, got err=%v", err)
+		}
+		// Cleanly close out the generation so subsequent operations see recon_in_progress=0.
+		_, _ = b.reconcileBytes(ctx, true)
+	})
 }
 
 // ── Realistic-Size Performance Benchmarks ─────────────────────────────────────
