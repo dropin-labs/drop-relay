@@ -1917,55 +1917,196 @@ func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T
 		}
 	})
 
-	// ── Rev 2 Review Finding 1: Partial Scheduled Enqueue vs Intentional Cancellation ──
+	// ── Rev 3 Finding 1: Ready & Scheduled Enqueue Retry Idempotency After Ambiguous Partial Failure ──
+	t.Run("enqueue_retry_after_partial_failure_no_duplicate_delivery", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "enq_retry"), RedisBufferOptions{
+			ClaimMinIdle:    2 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+
+		// 1A. Partial ready enqueue (HSET payloads + XADD stream succeeded; crashed BEFORE HSET meta / incr_bytes).
+		// Producer retries Enqueue() with the SAME ID BEFORE Reconcile() runs!
+		msg1 := sampleTestMsg("msg_ready_partial_retry", 512)
+		raw1, _ := json.Marshal(&redisContentPayload{
+			ID: msg1.ID, From: msg1.From, To: msg1.To, Subject: msg1.Subject, Text: msg1.Text, EnqueuedAt: time.Now().UTC(),
+		})
+		_ = b.client.HSet(ctx, b.keys.payloads, msg1.ID, string(raw1)).Err()
+		origSid, err := b.client.XAdd(ctx, &redis.XAddArgs{
+			Stream: b.keys.stream,
+			Values: map[string]any{"id": msg1.ID},
+		}).Result()
+		if err != nil {
+			t.Fatalf("inject partial ready stream entry: %v", err)
+		}
+
+		// Retry Enqueue() BEFORE Reconcile() -> MUST NOT add a 2nd stream entry!
+		if err := b.Enqueue(ctx, msg1); err != nil {
+			t.Fatalf("expected idempotent retry Enqueue on partial ready state to succeed, got %v", err)
+		}
+		if xlen, _ := b.client.XLen(ctx, b.keys.stream).Result(); xlen != 1 {
+			t.Fatalf("CRITICAL: retry Enqueue created duplicate stream entries (XLEN=%d, want 1)", xlen)
+		}
+		m1 := readMeta(t, b, msg1.ID)
+		if m1.Bucket != "stream" || m1.StreamID != origSid || m1.PayloadBytes != int64(len(raw1)) {
+			t.Fatalf("unexpected reconstructed meta after ready retry: %+v (want sid=%s)", m1, origSid)
+		}
+		if gotBytes := getRedisBucketBytes(t, b, "stream"); gotBytes != int64(len(raw1)) {
+			t.Fatalf("expected stream bytes=%d after ready retry recovery, got %d", len(raw1), gotBytes)
+		}
+		// Subsequent duplicate retry after meta exists MUST return ErrDuplicateID.
+		if err := b.Enqueue(ctx, msg1); !errors.Is(err, ErrDuplicateID) {
+			t.Fatalf("expected ErrDuplicateID after partial ready enqueue converged, got %v", err)
+		}
+		// Exactly ONE delivery results.
+		got1, err := b.Dequeue(ctx)
+		if err != nil || got1.ID != msg1.ID || got1.AckToken != origSid || len(got1.Text) != 512 {
+			t.Fatalf("unexpected delivery after ready retry: msg=%+v err=%v", got1, err)
+		}
+		if err := b.Ack(ctx, got1.ReceiptID()); err != nil {
+			t.Fatalf("Ack delivered msg1: %v", err)
+		}
+		shortCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+		defer cancel()
+		if dup, dErr := b.Dequeue(shortCtx); dup != nil || !errors.Is(dErr, context.DeadlineExceeded) {
+			t.Fatalf("expected exactly ONE delivery (no duplicate), got msg=%+v err=%v", dup, dErr)
+		}
+
+		// 1B. Uncommitted payload-only ready enqueue (OOM after HSET payloads, BEFORE XADD stream).
+		// Producer retries Enqueue() BEFORE Reconcile() -> cleans orphan payload & commits ONCE!
+		msg2 := sampleTestMsg("msg_ready_payload_only_retry", 384)
+		_ = b.client.HSet(ctx, b.keys.payloads, msg2.ID, `{"id":"msg_ready_payload_only_retry","stale":true}`).Err()
+		if err := b.Enqueue(ctx, msg2); err != nil {
+			t.Fatalf("expected retry Enqueue after payload-only failure to succeed, got %v", err)
+		}
+		if xlen, _ := b.client.XLen(ctx, b.keys.stream).Result(); xlen != 1 {
+			t.Fatalf("expected XLEN=1 after payload-only retry, got %d", xlen)
+		}
+		got2, err := b.Dequeue(ctx)
+		if err != nil || got2.ID != msg2.ID || len(got2.Text) != 384 {
+			t.Fatalf("unexpected delivery after payload-only retry: %+v err=%v", got2, err)
+		}
+		_ = b.Ack(ctx, got2.ReceiptID())
+
+		// 1C. Consumer Dequeue() reaches partial ready enqueue (payload + stream, NO meta) BEFORE retry or Reconcile()!
+		msg3 := sampleTestMsg("msg_ready_dequeue_first", 256)
+		raw3, _ := json.Marshal(&redisContentPayload{
+			ID: msg3.ID, From: msg3.From, To: msg3.To, Subject: msg3.Subject, Text: msg3.Text, EnqueuedAt: time.Now().UTC(),
+		})
+		_ = b.client.HSet(ctx, b.keys.payloads, msg3.ID, string(raw3)).Err()
+		_, _ = b.client.XAdd(ctx, &redis.XAddArgs{Stream: b.keys.stream, Values: map[string]any{"id": msg3.ID}}).Result()
+		got3, err := b.Dequeue(ctx)
+		if err != nil || got3.ID != msg3.ID || len(got3.Text) != 256 {
+			t.Fatalf("Dequeue on partial ready enqueue must reconstruct meta & deliver, got %+v err=%v", got3, err)
+		}
+		if err := b.Ack(ctx, got3.ReceiptID()); err != nil {
+			t.Fatalf("Ack msg3: %v", err)
+		}
+
+		// 1D. Partial scheduled enqueue (HSET payloads + ZADD delayed, crashed BEFORE HSET meta):
+		// producer retries Enqueue() BEFORE Reconcile() -> reconstructs meta, keeps single ZSET entry!
+		due4 := time.Now().UTC().Add(150 * time.Millisecond)
+		msg4 := sampleTestMsg("msg_sched_partial_retry", 300)
+		msg4.SendAt = due4
+		raw4, _ := json.Marshal(&redisContentPayload{
+			ID: msg4.ID, From: msg4.From, To: msg4.To, Subject: msg4.Subject, Text: msg4.Text, EnqueuedAt: time.Now().UTC(),
+		})
+		_ = b.client.HSet(ctx, b.keys.payloads, msg4.ID, string(raw4)).Err()
+		_ = b.client.ZAdd(ctx, b.keys.delayed, redis.Z{Score: float64(due4.UnixMilli()), Member: msg4.ID}).Err()
+		if err := b.Enqueue(ctx, msg4); err != nil {
+			t.Fatalf("expected retry Enqueue on partial scheduled state to succeed, got %v", err)
+		}
+		if zcard, _ := b.client.ZCard(ctx, b.keys.delayed).Result(); zcard != 1 {
+			t.Fatalf("expected ZCARD=1, got %d", zcard)
+		}
+		m4 := readMeta(t, b, msg4.ID)
+		if m4.Bucket != "scheduled" || m4.SendAtMs != due4.UnixMilli() {
+			t.Fatalf("unexpected reconstructed scheduled meta: %+v", m4)
+		}
+		if gotB := getRedisBucketBytes(t, b, "scheduled"); gotB != int64(len(raw4)) {
+			t.Fatalf("expected scheduled bytes=%d, got %d", len(raw4), gotB)
+		}
+		// Wait until due, promote, and confirm single delivery.
+		time.Sleep(200 * time.Millisecond)
+		res, err := promoteDueScript.Run(ctx, b.client,
+			[]string{b.keys.stream, b.keys.delayed, b.keys.meta, b.keys.bytes},
+			time.Now().UTC().UnixMilli(), b.readyCapacity, b.maxStreamBytes, b.promoteBatchSize,
+		).Int64Slice()
+		if err != nil || len(res) < 1 || res[0] != 1 {
+			t.Fatalf("promote recovered scheduled retry: res=%v err=%v", res, err)
+		}
+		got4, err := b.Dequeue(ctx)
+		if err != nil || got4.ID != msg4.ID || len(got4.Text) != 300 {
+			t.Fatalf("Dequeue recovered scheduled msg4: %+v err=%v", got4, err)
+		}
+		_ = b.Ack(ctx, got4.ReceiptID())
+	})
+
+	// ── Rev 3 Finding 2: Reachable Scheduled Enqueue Prefixes vs. Intentional Cancellation ──
+	// Exact enqueueScheduledScript write order: HSET payloads -> ZADD delayed -> HSET meta -> incr_bytes.
+	// Exact cancelScheduledScript write order:  HDEL payloads -> ZREM delayed -> HDEL meta -> decr_bytes.
 	t.Run("partial_scheduled_enqueue_vs_intentional_cancellation", func(t *testing.T) {
 		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "sched_enq"), RedisBufferOptions{
 			ClaimMinIdle:    100 * time.Millisecond,
 			PromoteInterval: 10 * time.Minute,
 		})
 
-		// Case A: Incomplete scheduled enqueue — payload + meta written (aged > minOrphanAgeMs!),
-		// crashed BEFORE ZADD delayed! Reconcile MUST reconstruct delayed ZSET (NOT delete it!).
-		dueAt := time.Now().UTC().Add(150 * time.Millisecond)
-		dueMs := dueAt.UnixMilli()
-		contentA := `{"id":"msg_sched_pre_zadd","from":"a@example.com","to":["b@example.com"],"subject":"SchedA","text":"recover-me"}`
-		_ = b.client.HSet(ctx, b.keys.payloads, "msg_sched_pre_zadd", contentA).Err()
-		metaA, _ := json.Marshal(&redisMessageMeta{
-			PayloadBytes: int64(len(contentA)),
+		// Reachable Prefix 1 (after HSET payloads, BEFORE ZADD delayed): Enqueue() returned an error
+		// (message was NOT accepted). Reconcile cleans up the uncommitted orphan payload.
+		_ = b.client.HSet(ctx, b.keys.payloads, "msg_sched_uncommitted_payload_only",
+			`{"id":"msg_sched_uncommitted_payload_only","from":"a@example.com","to":["b@example.com"],"subject":"Uncommitted","text":"never-accepted"}`).Err()
+
+		// Reachable Prefix 2 (after HSET payloads + ZADD delayed, BEFORE HSET meta):
+		// Reconcile MUST reconstruct meta with exact ZSCORE dueMs, repair bytes, and deliver when due!
+		dueP2 := time.Now().UTC().Add(150 * time.Millisecond)
+		dueP2Ms := dueP2.UnixMilli()
+		contentP2 := `{"id":"msg_sched_prefix2_pre_meta","from":"a@example.com","to":["b@example.com"],"subject":"Prefix2","text":"recover-prefix2"}`
+		_ = b.client.HSet(ctx, b.keys.payloads, "msg_sched_prefix2_pre_meta", contentP2).Err()
+		_ = b.client.ZAdd(ctx, b.keys.delayed, redis.Z{Score: float64(dueP2Ms), Member: "msg_sched_prefix2_pre_meta"}).Err()
+
+		// Reachable Prefix 3 (after HSET payloads + ZADD delayed + HSET meta, BEFORE incr_bytes):
+		// bytes["scheduled"] is understated; Reconcile repairs bytes and retry returns ErrDuplicateID.
+		dueP3 := time.Now().UTC().Add(time.Hour)
+		msgP3 := sampleTestMsg("msg_sched_prefix3_pre_bytes", 240)
+		msgP3.SendAt = dueP3
+		if err := b.Enqueue(ctx, msgP3); err != nil {
+			t.Fatalf("Enqueue msgP3: %v", err)
+		}
+		mP3 := readMeta(t, b, msgP3.ID)
+		_ = b.client.HSet(ctx, b.keys.bytes, "scheduled", "0").Err()
+
+		// Defensive ZSET-loss recovery (explicitly NOT a write-order prefix of current enqueueScheduledScript,
+		// but guards against external ZSET loss / older-writer states without resurrecting cancelled entries).
+		dueDef := time.Now().UTC().Add(2 * time.Hour).UnixMilli()
+		contentDef := `{"id":"msg_sched_defensive_zset_loss","from":"a@example.com","to":["b@example.com"],"subject":"Def","text":"zset-restored"}`
+		_ = b.client.HSet(ctx, b.keys.payloads, "msg_sched_defensive_zset_loss", contentDef).Err()
+		metaDef, _ := json.Marshal(&redisMessageMeta{
+			PayloadBytes: int64(len(contentDef)),
 			Bucket:       "scheduled",
-			SendAtMs:     dueMs,
+			SendAtMs:     dueDef,
 			CreatedAtMs:  time.Now().Add(-2 * time.Hour).UnixMilli(),
 		})
-		_ = b.client.HSet(ctx, b.keys.meta, "msg_sched_pre_zadd", string(metaA)).Err()
+		_ = b.client.HSet(ctx, b.keys.meta, "msg_sched_defensive_zset_loss", string(metaDef)).Err()
 
-		// Case B: Partial scheduled enqueue — payload + ZADD delayed written, crashed BEFORE HSET meta!
-		dueB := time.Now().UTC().Add(time.Hour).UnixMilli()
-		contentB := `{"id":"msg_sched_pre_meta","from":"a@example.com","to":["b@example.com"],"subject":"SchedB","text":"reconstruct-meta"}`
-		_ = b.client.HSet(ctx, b.keys.payloads, "msg_sched_pre_meta", contentB).Err()
-		_ = b.client.ZAdd(ctx, b.keys.delayed, redis.Z{Score: float64(dueB), Member: "msg_sched_pre_meta"}).Err()
-
-		// Case C: Interrupted intentional cancellation — cancelScheduledScript deleted payload + ZREM delayed,
-		// crashed BEFORE HDEL meta. MUST delete orphan meta and NEVER resurrect into delayed!
+		// Cancel Prefix 1 (after HDEL payloads, BEFORE ZREM delayed + HDEL meta): MUST delete, NEVER resurrect!
 		metaCancelled1, _ := json.Marshal(&redisMessageMeta{
-			PayloadBytes: 500,
-			Bucket:       "scheduled",
-			SendAtMs:     time.Now().UTC().Add(time.Hour).UnixMilli(),
-			CreatedAtMs:  time.Now().UTC().UnixMilli(), // brand new — still must NOT resurrect!
-		})
-		_ = b.client.HSet(ctx, b.keys.meta, "msg_cancelled_post_zrem", string(metaCancelled1)).Err()
-
-		// Case D: Interrupted intentional cancellation — cancelScheduledScript deleted payload ONLY,
-		// crashed BEFORE ZREM delayed + HDEL meta. MUST remove delayed + meta and NEVER resurrect!
-		metaCancelled2, _ := json.Marshal(&redisMessageMeta{
 			PayloadBytes: 400,
 			Bucket:       "scheduled",
-			SendAtMs:     time.Now().UTC().Add(time.Hour).UnixMilli(),
+			SendAtMs:     dueDef,
 			CreatedAtMs:  time.Now().UTC().UnixMilli(),
 		})
-		_ = b.client.HSet(ctx, b.keys.meta, "msg_cancelled_pre_zrem", string(metaCancelled2)).Err()
-		_ = b.client.ZAdd(ctx, b.keys.delayed, redis.Z{Score: float64(dueB), Member: "msg_cancelled_pre_zrem"}).Err()
+		_ = b.client.HSet(ctx, b.keys.meta, "msg_cancelled_pre_zrem", string(metaCancelled1)).Err()
+		_ = b.client.ZAdd(ctx, b.keys.delayed, redis.Z{Score: float64(dueDef), Member: "msg_cancelled_pre_zrem"}).Err()
 
-		// Case E: Normal cancelScheduledScript execution must stay permanently cancelled across Reconcile.
+		// Cancel Prefix 2 (after HDEL payloads + ZREM delayed, BEFORE HDEL meta): MUST delete, NEVER resurrect!
+		metaCancelled2, _ := json.Marshal(&redisMessageMeta{
+			PayloadBytes: 500,
+			Bucket:       "scheduled",
+			SendAtMs:     dueDef,
+			CreatedAtMs:  time.Now().UTC().UnixMilli(),
+		})
+		_ = b.client.HSet(ctx, b.keys.meta, "msg_cancelled_post_zrem", string(metaCancelled2)).Err()
+
+		// Normal cancelScheduledScript execution must remain permanently deleted.
 		normalCancel := sampleTestMsg("msg_cancelled_normal", 200)
 		normalCancel.SendAt = time.Now().UTC().Add(time.Hour)
 		if err := b.Enqueue(ctx, normalCancel); err != nil {
@@ -1979,61 +2120,63 @@ func TestRedisBuffer_PartialDLQReplayAndPromoteReconciliation_RT05d(t *testing.T
 		if err != nil {
 			t.Fatalf("Reconcile: %v", err)
 		}
-		if repaired["partial_scheduled_enqueue_repaired"] != 1 {
-			t.Fatalf("expected partial_scheduled_enqueue_repaired=1, got %+v", repaired)
-		}
-		if repaired["partial_enqueue_repaired"] != 1 {
-			t.Fatalf("expected partial_enqueue_repaired=1, got %+v", repaired)
-		}
-		if repaired["orphan_meta_deleted"] != 1 {
-			t.Fatalf("expected orphan_meta_deleted=1 (cancelled post-ZREM), got %+v", repaired)
-		}
-		if repaired["missing_payload_repaired"] != 1 {
-			t.Fatalf("expected missing_payload_repaired=1 (cancelled pre-ZREM), got %+v", repaired)
-		}
-		if repaired["bytes_reconciled"] != 1 {
-			t.Fatalf("expected bytes_reconciled=1, got %+v", repaired)
+		for wantKey, wantCount := range map[string]int{
+			"orphan_payload_deleted":             1,
+			"partial_enqueue_repaired":           1,
+			"partial_scheduled_enqueue_repaired": 1,
+			"orphan_meta_deleted":                1,
+			"missing_payload_repaired":           1,
+			"bytes_reconciled":                   1,
+		} {
+			if repaired[wantKey] != wantCount {
+				t.Fatalf("expected %s=%d, got %+v", wantKey, wantCount, repaired)
+			}
 		}
 
-		// Verify Case A reconstructed with exact dueMs and delivers cleanly once due!
-		scA, err := b.client.ZScore(ctx, b.keys.delayed, "msg_sched_pre_zadd").Result()
-		if err != nil || int64(scA) != dueMs {
-			t.Fatalf("expected msg_sched_pre_zadd in delayed with score=%d, got %v err=%v", dueMs, scA, err)
+		// Prefix 2 reconstructed meta with exact dueP2Ms & payload bytes!
+		mP2 := readMeta(t, b, "msg_sched_prefix2_pre_meta")
+		if mP2.Bucket != "scheduled" || mP2.SendAtMs != dueP2Ms || mP2.PayloadBytes != int64(len(contentP2)) {
+			t.Fatalf("unexpected reconstructed Prefix 2 meta: %+v", mP2)
 		}
-		// Verify Case B reconstructed meta with exact dueB!
-		mB := readMeta(t, b, "msg_sched_pre_meta")
-		if mB.Bucket != "scheduled" || mB.SendAtMs != dueB || mB.PayloadBytes != int64(len(contentB)) {
-			t.Fatalf("unexpected reconstructed meta for Case B: %+v", mB)
+		// Prefix 3 duplicate retry MUST return ErrDuplicateID!
+		if err := b.Enqueue(ctx, msgP3); !errors.Is(err, ErrDuplicateID) {
+			t.Fatalf("expected Prefix 3 retry to return ErrDuplicateID, got %v", err)
 		}
-		// Verify Cases C, D, E were NEVER resurrected!
-		for _, gone := range []string{"msg_cancelled_post_zrem", "msg_cancelled_pre_zrem", "msg_cancelled_normal"} {
+		// Defensive ZSET-loss restored!
+		if scDef, err := b.client.ZScore(ctx, b.keys.delayed, "msg_sched_defensive_zset_loss").Result(); err != nil || int64(scDef) != dueDef {
+			t.Fatalf("expected defensive ZSET restore with score=%d, got %v err=%v", dueDef, scDef, err)
+		}
+		// Cancelled entries & uncommitted payload MUST NOT exist!
+		for _, gone := range []string{"msg_sched_uncommitted_payload_only", "msg_cancelled_pre_zrem", "msg_cancelled_post_zrem", "msg_cancelled_normal"} {
 			if _, zErr := b.client.ZScore(ctx, b.keys.delayed, gone).Result(); !errors.Is(zErr, redis.Nil) {
-				t.Fatalf("cancelled message %s was resurrected in delayed ZSET!", gone)
+				t.Fatalf("deleted/uncommitted message %s found in delayed ZSET!", gone)
 			}
 			if ex, _ := b.client.HExists(ctx, b.keys.meta, gone).Result(); ex {
-				t.Fatalf("cancelled message %s still present in meta", gone)
+				t.Fatalf("deleted/uncommitted message %s still present in meta", gone)
+			}
+			if ex, _ := b.client.HExists(ctx, b.keys.payloads, gone).Result(); ex {
+				t.Fatalf("deleted/uncommitted message %s still present in payloads", gone)
 			}
 		}
-		// Exact scheduled bytes == len(contentA) + len(contentB).
-		wantSchedBytes := int64(len(contentA) + len(contentB))
+		wantSchedBytes := int64(len(contentP2)) + mP3.PayloadBytes + int64(len(contentDef))
 		if got := getRedisBucketBytes(t, b, "scheduled"); got != wantSchedBytes {
-			t.Fatalf("expected scheduled bytes=%d, got %d", wantSchedBytes, got)
+			t.Fatalf("expected exact scheduled bytes=%d, got %d", wantSchedBytes, got)
 		}
 
-		// Wait until dueA passes, promote, and verify Case A delivers intact!
+		// Wait for Prefix 2 to become due, promote, and verify intact delivery!
 		time.Sleep(200 * time.Millisecond)
 		res, err := promoteDueScript.Run(ctx, b.client,
 			[]string{b.keys.stream, b.keys.delayed, b.keys.meta, b.keys.bytes},
 			time.Now().UTC().UnixMilli(), b.readyCapacity, b.maxStreamBytes, b.promoteBatchSize,
 		).Int64Slice()
 		if err != nil || len(res) < 1 || res[0] != 1 {
-			t.Fatalf("expected recovered scheduled message to promote: res=%v err=%v", res, err)
+			t.Fatalf("expected Prefix 2 scheduled message to promote: res=%v err=%v", res, err)
 		}
-		deliveredA, err := b.Dequeue(ctx)
-		if err != nil || deliveredA.ID != "msg_sched_pre_zadd" || deliveredA.Text != "recover-me" {
-			t.Fatalf("expected recovered msg_sched_pre_zadd, got %+v err=%v", deliveredA, err)
+		deliveredP2, err := b.Dequeue(ctx)
+		if err != nil || deliveredP2.ID != "msg_sched_prefix2_pre_meta" || deliveredP2.Text != "recover-prefix2" {
+			t.Fatalf("expected Prefix 2 recovered message, got %+v err=%v", deliveredP2, err)
 		}
-		_ = b.Ack(ctx, deliveredA.ReceiptID())
+		_ = b.Ack(ctx, deliveredP2.ReceiptID())
 	})
 
 	// ── Rev 2 Review Finding 2: Independently Verifiable & Strictly Idempotent Byte Accounting ──
@@ -2788,6 +2931,321 @@ func TestRedisBuffer_ClusterPrimaryFailover_RT04b(t *testing.T) {
 	}
 	if getRedisBucketBytes(t, b, "stream") != 0 || getRedisBucketBytes(t, b, "scheduled") != 0 {
 		t.Fatalf("expected 0 bytes after failover operations")
+	}
+}
+
+// TestRedisBuffer_ChunkedReconcileBytesUnderConcurrentTraffic_RT05g verifies the generation-tagged
+// write barrier in Script #12 (reconcileBytesScript): under simultaneous live Enqueue, Dequeue/Ack,
+// Nack-retry, and Nack-DLQ traffic, chunked reconciliation repairs drifted byte counters to exact
+// ground truth with zero discrepancy and zero race.
+func TestRedisBuffer_ChunkedReconcileBytesUnderConcurrentTraffic_RT05g(t *testing.T) {
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05g_conc"), RedisBufferOptions{
+		ReadyCapacity:     2000,
+		ScheduledCapacity: 2000,
+		DLQMaxEntries:     2000,
+		MaxAttempts:       3,
+		ClaimMinIdle:      5 * time.Second,
+		PromoteInterval:   10 * time.Minute,
+	})
+
+	// Seed 200 ready + 100 scheduled messages, then deliberately corrupt {tag}:bytes.
+	for i := 0; i < 200; i++ {
+		if err := b.Enqueue(ctx, sampleTestMsg(fmt.Sprintf("seed_r_%d", i), 256)); err != nil {
+			t.Fatalf("seed ready %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 100; i++ {
+		sm := sampleTestMsg(fmt.Sprintf("seed_s_%d", i), 300)
+		sm.SendAt = time.Now().UTC().Add(time.Hour)
+		if err := b.Enqueue(ctx, sm); err != nil {
+			t.Fatalf("seed sched %d: %v", i, err)
+		}
+	}
+	_ = b.client.HSet(ctx, b.keys.bytes, "stream", "9999999", "scheduled", "0", "dlq", "77777").Err()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Producer goroutine continuously enqueuing ready + scheduled messages during reconciliation.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			m := sampleTestMsg(fmt.Sprintf("live_p_%d", i), 200+(i%128))
+			if i%3 == 0 {
+				m.SendAt = time.Now().UTC().Add(time.Hour)
+			}
+			_ = b.Enqueue(ctx, m)
+			if i >= 180 {
+				return
+			}
+		}
+	}()
+
+	// Consumer goroutine continuously dequeuing and doing Ack / Nack-retry / Nack-DLQ during reconciliation.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			dCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			m, err := b.Dequeue(dCtx)
+			cancel()
+			if err != nil {
+				continue
+			}
+			switch i % 4 {
+			case 0, 1:
+				_ = b.Ack(ctx, m.ReceiptID())
+			case 2:
+				_ = b.Nack(ctx, m.ReceiptID(), errors.New("451 temp"))
+			case 3:
+				_ = b.Nack(ctx, m.ReceiptID(), MarkPermanent(errors.New("550 perm")))
+			}
+		}
+	}()
+
+	// Run 3 consecutive chunked byte reconciliations right through the live traffic!
+	for r := 0; r < 3; r++ {
+		if _, err := b.reconcileBytes(ctx, true); err != nil {
+			t.Fatalf("concurrent reconcileBytes run %d: %v", r, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	close(stop)
+	wg.Wait()
+
+	// Run one final idempotency check and compare stored {tag}:bytes against independent Go sum of {tag}:meta!
+	repairedAfterStop, err := b.reconcileBytes(ctx, true)
+	if err != nil {
+		t.Fatalf("final reconcileBytes: %v", err)
+	}
+	if repairedAfterStop {
+		t.Fatalf("expected concurrent write-barrier sweep to ALREADY leave exact ground-truth bytes with zero drift!")
+	}
+
+	allMeta, err := b.client.HGetAll(ctx, b.keys.meta).Result()
+	if err != nil {
+		t.Fatalf("HGetAll meta: %v", err)
+	}
+	want := map[string]int64{"stream": 0, "scheduled": 0, "dlq": 0}
+	for _, raw := range allMeta {
+		var m redisMessageMeta
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatalf("unmarshal meta: %v", err)
+		}
+		want[m.Bucket] += m.PayloadBytes
+	}
+	for _, bucket := range []string{"stream", "scheduled", "dlq"} {
+		got := getRedisBucketBytes(t, b, bucket)
+		if got != want[bucket] {
+			t.Fatalf("bucket %s byte mismatch after concurrent reconciliation: got=%d want=%d", bucket, got, want[bucket])
+		}
+	}
+}
+
+// TestRedisBuffer_DesignAmendment_MaxCardinality31KBenchmark measures worst-case Script #12
+// chunked reconciliation duration, per-chunk Lua latency, Redis Lua memory, and concurrent
+// Enqueue / Dequeue+Ack p50/p95/p99 latency at Rev 3.2's maximum default cardinality (31,000 entries:
+// 10,000 stream + 11,000 scheduled + 10,000 DLQ). Run with TEST_REDIS_BENCH_31K=1.
+func TestRedisBuffer_DesignAmendment_MaxCardinality31KBenchmark(t *testing.T) {
+	if os.Getenv("TEST_REDIS_BENCH_31K") != "1" {
+		t.Skip("skipping 31,000-entry Script #12 design-amendment benchmark (set TEST_REDIS_BENCH_31K=1)")
+	}
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "bench31k"), RedisBufferOptions{
+		ReadyCapacity:          20000,
+		ScheduledCapacity:      20000,
+		DLQMaxEntries:          20000,
+		MaxBufferBytes:         256 * 1024 * 1024,
+		MaxScheduledBytes:      256 * 1024 * 1024,
+		MaxDLQBytes:            256 * 1024 * 1024,
+		ClaimMinIdle:           30 * time.Second,
+		PromoteInterval:        10 * time.Minute,
+		ExternalConfigVerified: true,
+	})
+
+	// Seed 31,000 metadata entries (10,000 stream + 11,000 scheduled + 10,000 DLQ) via pipelined HSET.
+	const totalEntries = 31000
+	const batchSize = 500
+	nowMs := time.Now().UTC().UnixMilli()
+	for start := 0; start < totalEntries; start += batchSize {
+		pipe := b.client.Pipeline()
+		for i := start; i < start+batchSize && i < totalEntries; i++ {
+			bucket := "stream"
+			if i >= 10000 && i < 21000 {
+				bucket = "scheduled"
+			} else if i >= 21000 {
+				bucket = "dlq"
+			}
+			m := redisMessageMeta{
+				Attempts:     1,
+				LastError:    "451 temp",
+				PayloadBytes: 10240,
+				Bucket:       bucket,
+				CreatedAtMs:  nowMs,
+			}
+			raw, _ := json.Marshal(&m)
+			pipe.HSet(ctx, b.keys.meta, fmt.Sprintf("seed31k_%06d", i), string(raw))
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			t.Fatalf("seed pipeline at %d: %v", start, err)
+		}
+	}
+	// Deliberately zero out {tag}:bytes so reconciliation performs a real full repair.
+	_ = b.client.HSet(ctx, b.keys.bytes, "stream", "0", "scheduled", "0", "dlq", "0").Err()
+
+	// Pre-populate 100 real live messages in stream for concurrent Dequeue+Ack workers during the sweep.
+	for i := 0; i < 100; i++ {
+		if err := b.Enqueue(ctx, sampleTestMsg(fmt.Sprintf("live_pre_%d", i), 10240)); err != nil {
+			t.Fatalf("Enqueue live_pre_%d: %v", i, err)
+		}
+	}
+
+	stopTraffic := make(chan struct{})
+	var enqLatMu, deqLatMu sync.Mutex
+	var enqLats, deqLats []time.Duration
+	var trafficWg sync.WaitGroup
+
+	// Concurrent 10 KB producer during 31K sweep.
+	trafficWg.Add(1)
+	go func() {
+		defer trafficWg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopTraffic:
+				return
+			default:
+			}
+			t0 := time.Now()
+			err := b.Enqueue(ctx, sampleTestMsg(fmt.Sprintf("live_enq_%d", i), 10240))
+			dt := time.Since(t0)
+			if err == nil {
+				enqLatMu.Lock()
+				enqLats = append(enqLats, dt)
+				enqLatMu.Unlock()
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	// Concurrent Dequeue+Ack consumer during 31K sweep.
+	trafficWg.Add(1)
+	go func() {
+		defer trafficWg.Done()
+		for {
+			select {
+			case <-stopTraffic:
+				return
+			default:
+			}
+			dCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			t0 := time.Now()
+			m, err := b.Dequeue(dCtx)
+			if err == nil {
+				_ = b.Ack(ctx, m.ReceiptID())
+				dt := time.Since(t0)
+				deqLatMu.Lock()
+				deqLats = append(deqLats, dt)
+				deqLatMu.Unlock()
+			}
+			cancel()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	// Time the full 31,000-entry chunked reconciliation AND measure individual chunk latencies.
+	sweepStart := time.Now()
+	gen, err := reconcileBytesScript.Run(ctx, b.client, []string{b.keys.meta, b.keys.bytes}, "start", time.Now().UTC().UnixMilli(), "1").Int64()
+	if err != nil || gen <= 0 {
+		t.Fatalf("start 31K sweep: gen=%d err=%v", gen, err)
+	}
+	var chunkLats []time.Duration
+	var cursor uint64
+	for {
+		pairs, nextCursor, sErr := b.client.HScan(ctx, b.keys.meta, cursor, "*", redisReconcileBytesChunkSize).Result()
+		if sErr != nil {
+			t.Fatalf("HScan 31K: %v", sErr)
+		}
+		if len(pairs) > 0 {
+			args := make([]any, 0, 2+len(pairs)/2)
+			args = append(args, "chunk", gen)
+			for i := 0; i < len(pairs); i += 2 {
+				args = append(args, pairs[i])
+			}
+			c0 := time.Now()
+			if _, cErr := reconcileBytesScript.Run(ctx, b.client, []string{b.keys.meta, b.keys.bytes}, args...).Int64(); cErr != nil {
+				t.Fatalf("chunk 31K: %v", cErr)
+			}
+			chunkLats = append(chunkLats, time.Since(c0))
+		}
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
+	}
+	repaired, err := reconcileBytesScript.Run(ctx, b.client, []string{b.keys.meta, b.keys.bytes}, "finish", gen).Int64()
+	sweepElapsed := time.Since(sweepStart)
+	if err != nil || repaired != 1 {
+		t.Fatalf("finish 31K sweep: repaired=%d err=%v", repaired, err)
+	}
+
+	close(stopTraffic)
+	trafficWg.Wait()
+
+	pct := func(vals []time.Duration, p int) time.Duration {
+		if len(vals) == 0 {
+			return 0
+		}
+		cp := append([]time.Duration(nil), vals...)
+		sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+		idx := (len(cp) - 1) * p / 100
+		return cp[idx]
+	}
+
+	memInfo, _ := b.client.Info(ctx, "memory").Result()
+	var usedMem, peakMem, luaMem string
+	for _, line := range strings.Split(memInfo, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "used_memory_human:"):
+			usedMem = strings.TrimPrefix(line, "used_memory_human:")
+		case strings.HasPrefix(line, "used_memory_peak_human:"):
+			peakMem = strings.TrimPrefix(line, "used_memory_peak_human:")
+		case strings.HasPrefix(line, "used_memory_lua_human:"):
+			luaMem = strings.TrimPrefix(line, "used_memory_lua_human:")
+		}
+	}
+
+	t.Logf("=== Script #12 Design Amendment Benchmark (N=31,000 meta entries + concurrent 10KB traffic) ===")
+	t.Logf("Total sweep duration: %v across %d chunks (chunkSize=%d)", sweepElapsed, len(chunkLats), redisReconcileBytesChunkSize)
+	t.Logf("Per-chunk Lua latency:  p50=%v  p95=%v  p99=%v  max=%v", pct(chunkLats, 50), pct(chunkLats, 95), pct(chunkLats, 99), pct(chunkLats, 100))
+	t.Logf("Concurrent Enqueue (%d ops):     p50=%v  p95=%v  p99=%v  max=%v", len(enqLats), pct(enqLats, 50), pct(enqLats, 95), pct(enqLats, 99), pct(enqLats, 100))
+	t.Logf("Concurrent Dequeue+Ack (%d ops): p50=%v  p95=%v  p99=%v  max=%v", len(deqLats), pct(deqLats, 50), pct(deqLats, 95), pct(deqLats, 99), pct(deqLats, 100))
+	t.Logf("Redis memory: used=%s peak=%s lua=%s", usedMem, peakMem, luaMem)
+
+	// Verify ZERO byte drift across all 31,000+ entries after stopping concurrent traffic!
+	driftedAfter, err := b.reconcileBytes(ctx, true)
+	if err != nil {
+		t.Fatalf("post-31K verification reconcileBytes: %v", err)
+	}
+	if driftedAfter {
+		t.Fatalf("expected ZERO byte drift after 31K concurrent write-barrier sweep!")
 	}
 }
 
