@@ -267,6 +267,24 @@ local function redis_now_ms()
 	return (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
 end
 
+-- Strictly parses an optional non-negative base-10 integer coordination field from a Redis hash.
+-- Missing field (false) defaults to 0; empty strings, negative integers, floats, whitespace, hex,
+-- signs, or non-numeric strings fail closed with an explicit error reply without mutating state.
+local function read_nonneg_int_strict(hash_key, field)
+	local raw = redis.call('HGET', hash_key, field)
+	if raw == false then
+		return 0, nil
+	end
+	if type(raw) ~= 'string' or not string.match(raw, '^%d+$') then
+		return nil, redis.error_reply('ERR corrupt coordination field ' .. field .. ': ' .. tostring(raw))
+	end
+	local v = tonumber(raw)
+	if v == nil or v < 0 or math.floor(v) ~= v then
+		return nil, redis.error_reply('ERR corrupt coordination field ' .. field .. ': ' .. tostring(raw))
+	end
+	return v, nil
+end
+
 local function recon_active_gen(bytes_key)
 	if redis.call('HGET', bytes_key, 'recon_in_progress') == '1' then
 		return tonumber(redis.call('HGET', bytes_key, 'recon_gen') or '0') or 0
@@ -311,10 +329,14 @@ end
 --      the (recon_del_dirty, recon_del_clear_epoch) CAS in start prevents both pre-sweep missed deletions and ABA.
 local function barrier_del_begin(bytes_key, m)
 	if not m then
-		return 0, false
+		return 0, false, nil
+	end
+	local _, derr = read_nonneg_int_strict(bytes_key, 'recon_del_dirty')
+	if derr then
+		return 0, false, derr
 	end
 	redis.call('HINCRBY', bytes_key, 'recon_del_dirty', 1)
-	return recon_active_gen(bytes_key), true
+	return recon_active_gen(bytes_key), true, nil
 end
 
 local function barrier_del_commit(bytes_key, m, bucket, delta, active_gen, armed)
@@ -545,7 +567,8 @@ if msgID ~= '' then
 	end
 end
 
-local activeGen, delArmed = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed, delErr = barrier_del_begin(KEYS[4], m)
+if delErr then return delErr end
 if msgID ~= '' then
 	-- Delete payload BEFORE meta so interrupted deletion can never be mistaken for an active message.
 	redis.call('HDEL', KEYS[2], msgID)
@@ -580,7 +603,8 @@ if m['bucket'] ~= 'scheduled' then
 end
 
 local b = tonumber(m['payload_bytes']) or 0
-local activeGen, delArmed = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed, delErr = barrier_del_begin(KEYS[4], m)
+if delErr then return delErr end
 -- Delete payload FIRST (memory-freeing): any partial cancel lacks payload and reconciles as deletion, never resurrection.
 redis.call('HDEL', KEYS[2], msgID)
 redis.call('ZREM', KEYS[1], msgID)
@@ -807,7 +831,8 @@ if msgID ~= '' then
 	end
 end
 
-local activeGen, delArmed = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed, delErr = barrier_del_begin(KEYS[4], m)
+if delErr then return delErr end
 if msgID ~= '' then
 	-- Delete payload FIRST so an interrupted purge never leaves a resurrectable payload.
 	redis.call('HDEL', KEYS[2], msgID)
@@ -1216,9 +1241,12 @@ if mode == 'start' then
 		leaseTTLMs = 100
 	end
 	local nowMs = redis_now_ms()
-	local curGen = tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0
-	local curDirty = tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0
-	local curEpoch = tonumber(redis.call('HGET', KEYS[2], 'recon_del_clear_epoch') or '0') or 0
+	local curGen, gerr = read_nonneg_int_strict(KEYS[2], 'recon_gen')
+	if gerr then return gerr end
+	local curDirty, derr = read_nonneg_int_strict(KEYS[2], 'recon_del_dirty')
+	if derr then return derr end
+	local curEpoch, eerr = read_nonneg_int_strict(KEYS[2], 'recon_del_clear_epoch')
+	if eerr then return eerr end
 	local nextEpoch = curEpoch
 	if curDirty > 0 then
 		if clearDirty < 0 or clearDirty ~= curDirty or clearEpoch ~= curEpoch then
@@ -1264,12 +1292,18 @@ if mode == 'chunk' then
 	end
 	local gen = tonumber(ARGV[2]) or 0
 	local owner = ARGV[3] or ''
+	local curDirty, derr = read_nonneg_int_strict(KEYS[2], 'recon_del_dirty')
+	if derr then return derr end
+	local _, eerr = read_nonneg_int_strict(KEYS[2], 'recon_del_clear_epoch')
+	if eerr then return eerr end
+	local curGen, gerr = read_nonneg_int_strict(KEYS[2], 'recon_gen')
+	if gerr then return gerr end
 	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1'
-		or (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) ~= gen
+		or curGen ~= gen
 		or (redis.call('HGET', KEYS[2], 'recon_owner') or '') ~= owner then
 		return -1
 	end
-	if (tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0) > 0 then
+	if curDirty > 0 then
 		-- A terminal deletion script failed mid-flight: invalidate this active generation
 		-- WITHOUT clearing recon_del_dirty so full tombstone cleanup runs before committing.
 		redis.call('HSET', KEYS[2],
@@ -1321,12 +1355,18 @@ end
 if mode == 'finish' then
 	local gen = tonumber(ARGV[2]) or 0
 	local owner = ARGV[3] or ''
+	local curDirty, derr = read_nonneg_int_strict(KEYS[2], 'recon_del_dirty')
+	if derr then return derr end
+	local _, eerr = read_nonneg_int_strict(KEYS[2], 'recon_del_clear_epoch')
+	if eerr then return eerr end
+	local curGen, gerr = read_nonneg_int_strict(KEYS[2], 'recon_gen')
+	if gerr then return gerr end
 	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1'
-		or (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) ~= gen
+		or curGen ~= gen
 		or (redis.call('HGET', KEYS[2], 'recon_owner') or '') ~= owner then
 		return -1
 	end
-	if (tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0) > 0 then
+	if curDirty > 0 then
 		-- Refuse to commit potentially overstated/understated accumulators; preserve recon_del_dirty
 		-- so full tombstone cleanup must run before any fresh sweep can commit.
 		redis.call('HSET', KEYS[2],
@@ -2676,19 +2716,54 @@ func (b *RedisBuffer) Reconcile(ctx context.Context) (map[string]int, error) {
 	return b.reconcileWithHooks(ctx, nil)
 }
 
+// parseNonNegCoordinationField strictly parses an optional non-negative base-10 integer
+// coordination field returned from Redis HMGET. Nil (absent field) maps to 0; empty strings,
+// whitespace, signs, floats, negative values, or non-numeric strings fail closed with an error.
+func parseNonNegCoordinationField(field string, raw any) (int64, error) {
+	if raw == nil {
+		return 0, nil
+	}
+	var s string
+	switch v := raw.(type) {
+	case string:
+		s = v
+	case []byte:
+		s = string(v)
+	default:
+		return 0, fmt.Errorf("corrupt coordination field %s: unexpected type %T (%v)", field, raw, raw)
+	}
+	if s == "" {
+		return 0, fmt.Errorf("corrupt coordination field %s: empty value", field)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("corrupt coordination field %s: invalid non-negative integer %q", field, s)
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("corrupt coordination field %s: invalid value %q", field, s)
+	}
+	return n, nil
+}
+
 func (b *RedisBuffer) readDeletionDirtyState(ctx context.Context) (dirty int64, epoch int64, err error) {
 	vals, err := b.client.HMGet(ctx, b.keys.bytes, "recon_del_dirty", "recon_del_clear_epoch").Result()
 	if err != nil {
 		return 0, 0, err
 	}
-	parseAt := func(i int) int64 {
-		if i >= len(vals) || vals[i] == nil {
-			return 0
-		}
-		v, _ := strconv.ParseInt(fmt.Sprint(vals[i]), 10, 64)
-		return v
+	if len(vals) < 2 {
+		return 0, 0, fmt.Errorf("incomplete HMGET reply for deletion dirty state: got %d values", len(vals))
 	}
-	return parseAt(0), parseAt(1), nil
+	dirty, err = parseNonNegCoordinationField("recon_del_dirty", vals[0])
+	if err != nil {
+		return 0, 0, err
+	}
+	epoch, err = parseNonNegCoordinationField("recon_del_clear_epoch", vals[1])
+	if err != nil {
+		return 0, 0, err
+	}
+	return dirty, epoch, nil
 }
 
 func (b *RedisBuffer) reconcileWithHooks(ctx context.Context, onEntry func(msgID, action string)) (map[string]int, error) {
@@ -3141,14 +3216,17 @@ func (b *RedisBuffer) waitForPeerReconcile(ctx context.Context, targetGen int64,
 
 	for {
 		vals, err := b.client.HMGet(ctx, b.keys.bytes,
-			"recon_in_progress", "recon_gen", "recon_completed_gen", "recon_heartbeat_ms", "recon_del_dirty",
+			"recon_in_progress", "recon_gen", "recon_completed_gen", "recon_heartbeat_ms", "recon_del_dirty", "recon_del_clear_epoch",
 		).Result()
 		if err != nil {
 			return false, err
 		}
+		if len(vals) < 6 {
+			return false, fmt.Errorf("incomplete HMGET reply waiting for peer reconcile: got %d values", len(vals))
+		}
 
 		strAt := func(i int) string {
-			if i >= len(vals) || vals[i] == nil {
+			if vals[i] == nil {
 				return ""
 			}
 			if s, ok := vals[i].(string); ok {
@@ -3156,16 +3234,24 @@ func (b *RedisBuffer) waitForPeerReconcile(ctx context.Context, targetGen int64,
 			}
 			return fmt.Sprint(vals[i])
 		}
-		intAt := func(i int) int64 {
-			v, _ := strconv.ParseInt(strAt(i), 10, 64)
-			return v
-		}
 
 		inProg := strAt(0)
-		curGen := intAt(1)
-		completedGen := intAt(2)
+		curGen, err := parseNonNegCoordinationField("recon_gen", vals[1])
+		if err != nil {
+			return false, err
+		}
+		completedGen, err := parseNonNegCoordinationField("recon_completed_gen", vals[2])
+		if err != nil {
+			return false, err
+		}
 		hb := strAt(3)
-		delDirty := intAt(4)
+		delDirty, err := parseNonNegCoordinationField("recon_del_dirty", vals[4])
+		if err != nil {
+			return false, err
+		}
+		if _, err := parseNonNegCoordinationField("recon_del_clear_epoch", vals[5]); err != nil {
+			return false, err
+		}
 
 		if completedGen >= targetGen {
 			return true, nil

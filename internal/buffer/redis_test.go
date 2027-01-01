@@ -5317,6 +5317,270 @@ func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
 	})
 }
 
+// TestParseNonNegCoordinationField_StrictValidation is a unit test (no Redis required) proving
+// Go strictly validates non-negative base-10 integer coordination fields and fails closed on
+// empty, negative, float, whitespace, signed, hex, overflow, or non-string values.
+func TestParseNonNegCoordinationField_StrictValidation(t *testing.T) {
+	valid := []struct {
+		raw  any
+		want int64
+	}{
+		{nil, 0},
+		{"0", 0},
+		{"1", 1},
+		{"42", 42},
+		{[]byte("9001"), 9001},
+	}
+	for _, tc := range valid {
+		got, err := parseNonNegCoordinationField("recon_del_dirty", tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("raw=%#v: got=(%d, %v), want=(%d, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	invalid := []any{
+		"",
+		"invalid",
+		"-1",
+		"-0",
+		"+1",
+		" 1",
+		"1 ",
+		"1.5",
+		"1e2",
+		"0x10",
+		"99999999999999999999999999999",
+		struct{}{},
+	}
+	for _, raw := range invalid {
+		got, err := parseNonNegCoordinationField("recon_del_dirty", raw)
+		if err == nil {
+			t.Fatalf("expected error for malformed coordination value %#v, got (%d, nil)", raw, got)
+		}
+		if !strings.Contains(err.Error(), "corrupt coordination field") {
+			t.Fatalf("expected descriptive error for %#v, got %v", raw, err)
+		}
+	}
+}
+
+// TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k verifies fail-closed validation
+// of recon_del_dirty and recon_del_clear_epoch in both Go and Lua across direct Reconcile(),
+// direct reconcileBytes() (Lua start), mid-sweep chunk/finish, startup NewRedisBufferWithOptions,
+// and terminal deletion (Ack) — proving corrupted fields are NEVER treated as 0 or overwritten.
+func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	malformedCases := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{"dirty_non_numeric", "recon_del_dirty", "invalid"},
+		{"dirty_negative", "recon_del_dirty", "-1"},
+		{"dirty_empty", "recon_del_dirty", ""},
+		{"dirty_float", "recon_del_dirty", "1.5"},
+		{"dirty_whitespace", "recon_del_dirty", " 1"},
+		{"epoch_non_numeric", "recon_del_clear_epoch", "corrupt"},
+		{"epoch_negative", "recon_del_clear_epoch", "-3"},
+		{"epoch_empty", "recon_del_clear_epoch", ""},
+		{"epoch_float", "recon_del_clear_epoch", "2.5"},
+		{"epoch_signed", "recon_del_clear_epoch", "+1"},
+	}
+
+	// 1. Direct Reconcile() (Go) and direct reconcileBytes() (Lua start) fail closed without overwriting.
+	t.Run("direct_reconcile_and_lua_start_fail_closed_preserving_corrupt_state", func(t *testing.T) {
+		for _, tc := range malformedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_dir_"+tc.name), RedisBufferOptions{
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				})
+				msg := sampleTestMsg("m_corrupt_dir", 256)
+				if err := b.Enqueue(ctx, msg); err != nil {
+					t.Fatalf("Enqueue: %v", err)
+				}
+				// Deliberately set bogus stream bytes to confirm reconciliation refuses to overwrite while corrupt.
+				_ = b.client.HSet(ctx, b.keys.bytes, "stream", "77777", tc.field, tc.value).Err()
+
+				// 1A. Direct Reconcile(ctx) fails closed in Go readDeletionDirtyState without mutating state.
+				if _, err := b.Reconcile(ctx); err == nil || !strings.Contains(err.Error(), "corrupt coordination field") {
+					t.Fatalf("expected Reconcile() to fail closed on %s=%q, got err=%v", tc.field, tc.value, err)
+				}
+				if got, err := b.client.HGet(ctx, b.keys.bytes, tc.field).Result(); err != nil || got != tc.value {
+					t.Fatalf("Reconcile() altered corrupted %s: got=%q (err=%v) want=%q", tc.field, got, err, tc.value)
+				}
+
+				// 1B. Direct reconcileBytes(ctx, true) hits Lua reconcileBytesScript('start') directly and fails closed!
+				if _, err := b.reconcileBytes(ctx, true); err == nil || !strings.Contains(err.Error(), "corrupt coordination field") {
+					t.Fatalf("expected reconcileBytes() Lua start to fail closed on %s=%q, got err=%v", tc.field, tc.value, err)
+				}
+				if got, err := b.client.HGet(ctx, b.keys.bytes, tc.field).Result(); err != nil || got != tc.value {
+					t.Fatalf("Lua start altered corrupted %s: got=%q (err=%v) want=%q", tc.field, got, err, tc.value)
+				}
+				if gotBytes := getRedisBucketBytes(t, b, "stream"); gotBytes != 77777 {
+					t.Fatalf("expected stream bytes untouched (77777) while coordination corrupt, got %d", gotBytes)
+				}
+			})
+		}
+	})
+
+	// 2. Mid-sweep chunk() and finish() fail closed without committing bytes or overwriting corrupted fields.
+	t.Run("mid_sweep_chunk_and_finish_fail_closed_preserving_corrupt_state", func(t *testing.T) {
+		for _, tc := range []struct {
+			field string
+			value string
+		}{
+			{"recon_del_dirty", "invalid"},
+			{"recon_del_dirty", "-2"},
+			{"recon_del_clear_epoch", "bad_epoch"},
+			{"recon_del_clear_epoch", "-1"},
+		} {
+			t.Run(tc.field+"_"+tc.value, func(t *testing.T) {
+				b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_mid"), RedisBufferOptions{
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				})
+				msg := sampleTestMsg("m_mid_corrupt", 300)
+				if err := b.Enqueue(ctx, msg); err != nil {
+					t.Fatalf("Enqueue: %v", err)
+				}
+				_ = b.client.HSet(ctx, b.keys.bytes, "stream", "88888").Err()
+
+				startRes, err := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					"start", b.consumerName, int64(15000),
+				).Int64Slice()
+				if err != nil || len(startRes) < 2 || startRes[0] != 1 {
+					t.Fatalf("start healthy sweep: res=%v err=%v", startRes, err)
+				}
+				gen := startRes[1]
+
+				// Corrupt field mid-sweep!
+				_ = b.client.HSet(ctx, b.keys.bytes, tc.field, tc.value).Err()
+
+				// chunk MUST fail closed and preserve corrupted value.
+				if _, err := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					"chunk", gen, b.consumerName, msg.ID,
+				).Int64(); err == nil || !strings.Contains(err.Error(), "corrupt coordination field") {
+					t.Fatalf("expected chunk to fail closed on %s=%q, got err=%v", tc.field, tc.value, err)
+				}
+				if got, _ := b.client.HGet(ctx, b.keys.bytes, tc.field).Result(); got != tc.value {
+					t.Fatalf("chunk altered corrupted %s: got=%q want=%q", tc.field, got, tc.value)
+				}
+
+				// finish MUST fail closed without committing bytes and preserve corrupted value.
+				if _, err := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					"finish", gen, b.consumerName,
+				).Int64(); err == nil || !strings.Contains(err.Error(), "corrupt coordination field") {
+					t.Fatalf("expected finish to fail closed on %s=%q, got err=%v", tc.field, tc.value, err)
+				}
+				if got, _ := b.client.HGet(ctx, b.keys.bytes, tc.field).Result(); got != tc.value {
+					t.Fatalf("finish altered corrupted %s: got=%q want=%q", tc.field, got, tc.value)
+				}
+				if gotBytes := getRedisBucketBytes(t, b, "stream"); gotBytes != 88888 {
+					t.Fatalf("finish committed bytes despite corrupt coordination field: got=%d want=88888", gotBytes)
+				}
+			})
+		}
+	})
+
+	// 3. Startup fail-closed (NewRedisBufferWithOptions) refuses to boot on malformed dirty or epoch fields,
+	//    preserves the corrupted state verbatim, and recovers cleanly once an operator repairs the field.
+	t.Run("startup_reconciliation_fails_closed_and_preserves_corrupt_fields", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			field string
+			value string
+		}{
+			{"startup_dirty_invalid", "recon_del_dirty", "invalid"},
+			{"startup_dirty_negative", "recon_del_dirty", "-4"},
+			{"startup_epoch_invalid", "recon_del_clear_epoch", "not_a_number"},
+			{"startup_epoch_negative", "recon_del_clear_epoch", "-2"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ns := uniqueTestNamespace(t, "rt05k_boot_"+tc.name)
+				seed := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				})
+				msg := sampleTestMsg("m_boot_corrupt", 320)
+				if err := seed.Enqueue(ctx, msg); err != nil {
+					t.Fatalf("Enqueue: %v", err)
+				}
+				rawMeta, _ := seed.client.HGet(ctx, seed.keys.meta, msg.ID).Result()
+				var m redisMessageMeta
+				_ = json.Unmarshal([]byte(rawMeta), &m)
+
+				// Corrupt coordination field before a new instance attempts startup.
+				_ = seed.client.HSet(ctx, seed.keys.bytes, tc.field, tc.value).Err()
+
+				badInst, err := NewRedisBufferWithOptions(u, ns, "relay_workers", RedisBufferOptions{
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				})
+				if err == nil {
+					_ = badInst.Close()
+					t.Fatalf("expected NewRedisBufferWithOptions to fail closed on %s=%q", tc.field, tc.value)
+				}
+				if !strings.Contains(err.Error(), "corrupt coordination field") {
+					t.Fatalf("expected corrupt coordination field error on startup, got %v", err)
+				}
+				// Verify corrupted field was NOT cleared or overwritten during failed startup!
+				if got, hErr := seed.client.HGet(ctx, seed.keys.bytes, tc.field).Result(); hErr != nil || got != tc.value {
+					t.Fatalf("failed startup altered corrupted %s: got=%q (err=%v) want=%q", tc.field, got, hErr, tc.value)
+				}
+
+				// Operator repairs the field -> startup now succeeds with exact ground-truth bytes!
+				_ = seed.client.HSet(ctx, seed.keys.bytes, tc.field, "0").Err()
+				okInst, err := NewRedisBufferWithOptions(u, ns, "relay_workers", RedisBufferOptions{
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				})
+				if err != nil {
+					t.Fatalf("expected startup to succeed after operator repaired %s: %v", tc.field, err)
+				}
+				defer func() { _ = okInst.Close() }()
+				if gotB := getRedisBucketBytes(t, okInst, "stream"); gotB != m.PayloadBytes {
+					t.Fatalf("expected exact stream bytes=%d after operator repair, got %d", m.PayloadBytes, gotB)
+				}
+			})
+		}
+	})
+
+	// 4. Terminal deletion (Ack) fails closed BEFORE deleting payload/meta when recon_del_dirty is negative/malformed.
+	t.Run("terminal_deletion_fails_closed_before_mutation_on_corrupt_dirty_field", func(t *testing.T) {
+		b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_del"), RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+		msg := sampleTestMsg("m_del_corrupt", 240)
+		if err := b.Enqueue(ctx, msg); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		got, err := b.Dequeue(ctx)
+		if err != nil || got.ID != msg.ID {
+			t.Fatalf("Dequeue: %+v err=%v", got, err)
+		}
+		_ = b.client.HSet(ctx, b.keys.bytes, "recon_del_dirty", "-1").Err()
+
+		if err := b.Ack(ctx, got.ReceiptID()); err == nil || !strings.Contains(err.Error(), "corrupt coordination field") {
+			t.Fatalf("expected Ack to fail closed on negative recon_del_dirty=-1, got err=%v", err)
+		}
+		if ex, _ := b.client.HExists(ctx, b.keys.payloads, msg.ID).Result(); !ex {
+			t.Fatalf("Ack deleted payload despite failing closed on corrupt recon_del_dirty!")
+		}
+		if ex, _ := b.client.HExists(ctx, b.keys.meta, msg.ID).Result(); !ex {
+			t.Fatalf("Ack deleted meta despite failing closed on corrupt recon_del_dirty!")
+		}
+		if val, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); val != "-1" {
+			t.Fatalf("Ack altered corrupted recon_del_dirty: got=%q want=\"-1\"", val)
+		}
+	})
+}
+
 // ── Realistic-Size Performance Benchmarks ─────────────────────────────────────
 
 func BenchmarkRedisBuffer_Enqueue_10KB(b *testing.B) {
