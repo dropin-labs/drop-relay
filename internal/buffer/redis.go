@@ -410,41 +410,81 @@ local function barrier_add_gen(bytes_key, m, bucket, delta, active_gen)
 	end
 end
 
+-- Strictly parses per-message metadata generation tag m['rg'] in [0, 2^53 - 1].
+-- Accepts:
+--   * nil / cjson.null              -> untagged entry (returns 0, nil)
+--   * valid base-10 decimal string  -> strictly ^%d+$ and <= 9007199254740991
+--   * valid legacy JSON number      -> exact non-negative integer <= 9007199254740991
+-- When max_gen > 0 (an active sweep generation), also rejects rg > max_gen so a corrupt future
+-- generation tag can never silently skip a live message during a byte sweep or distort accumulators.
+local function parse_meta_rg_strict(m, msg_id, max_gen)
+	local raw = m['rg']
+	if raw == nil or raw == cjson.null then
+		return 0, nil
+	end
+	local v = nil
+	local t = type(raw)
+	if t == 'string' then
+		if not string.match(raw, '^%d+$') or not is_within_safe_int_decimal(raw) then
+			return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': ' .. tostring(raw))
+		end
+		v = tonumber(raw)
+	elseif t == 'number' then
+		if raw ~= raw or raw < 0 or raw > MAX_SAFE_COORD_INT or math.floor(raw) ~= raw then
+			return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': ' .. tostring(raw))
+		end
+		v = raw
+	else
+		return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': unexpected type ' .. t)
+	end
+	if v == nil or v ~= v or v < 0 or v > MAX_SAFE_COORD_INT or math.floor(v) ~= v then
+		return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': ' .. tostring(raw))
+	end
+	if max_gen and max_gen > 0 and v > max_gen then
+		return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': future generation ' .. format_coord_int(v) .. ' > active ' .. format_coord_int(max_gen))
+	end
+	return v, nil
+end
+
 -- Failure-safe two-phase deletion barrier bracket for terminal deletions (Ack, CancelScheduled, PurgeDLQ).
--- Strictly validates BOTH recon_del_dirty (including pre-increment < 2^53 - 1 check) AND recon_active_gen
--- BEFORE arming recon_del_dirty or executing any destructive HDEL/XACK/XDEL/ZREM.
-local function barrier_del_begin(bytes_key, m)
+-- Strictly validates recon_del_dirty (including pre-increment < 2^53 - 1 check), recon_active_gen,
+-- AND per-message m['rg'] BEFORE arming recon_del_dirty or executing any destructive HDEL/XACK/XDEL/ZREM.
+local function barrier_del_begin(bytes_key, m, msg_id)
 	if not m then
-		return 0, false, nil
+		return 0, false, 0, nil
 	end
 	local curDirty, derr = read_nonneg_int_strict(bytes_key, 'recon_del_dirty')
 	if derr then
-		return 0, false, derr
+		return 0, false, 0, derr
 	end
 	if curDirty >= MAX_SAFE_COORD_INT then
-		return 0, false, redis.error_reply('ERR coordination field recon_del_dirty overflow')
+		return 0, false, 0, redis.error_reply('ERR coordination field recon_del_dirty overflow')
 	end
 	local activeGen, gerr = recon_active_gen(bytes_key)
 	if gerr then
-		return 0, false, gerr
+		return 0, false, 0, gerr
+	end
+	local metaRG, rgErr = parse_meta_rg_strict(m, msg_id, activeGen)
+	if rgErr then
+		return 0, false, 0, rgErr
 	end
 	redis.call('HINCRBY', bytes_key, 'recon_del_dirty', 1)
-	return activeGen, true, nil
+	return activeGen, true, metaRG, nil
 end
 
-local function barrier_del_commit(bytes_key, m, bucket, delta, active_gen, armed)
+local function barrier_del_commit(bytes_key, m, bucket, delta, active_gen, armed, meta_rg)
 	if not armed then
 		return
 	end
-	if active_gen and active_gen > 0 and m and delta and delta > 0 and bucket and bucket ~= '' and tonumber(m['rg'] or '0') == active_gen then
+	if active_gen and active_gen > 0 and m and delta and delta > 0 and bucket and bucket ~= '' and meta_rg == active_gen then
 		redis.call('HINCRBY', bytes_key, 'acc_' .. bucket, -delta)
 	end
 	redis.call('HINCRBY', bytes_key, 'recon_del_dirty', -1)
 end
 
-local function barrier_move_gen(bytes_key, m, from_bucket, to_bucket, delta, active_gen)
+local function barrier_move_gen(bytes_key, m, from_bucket, to_bucket, delta, active_gen, meta_rg)
 	if active_gen and active_gen > 0 and delta and delta > 0 and to_bucket and to_bucket ~= '' then
-		if tonumber(m['rg'] or '0') == active_gen then
+		if meta_rg == active_gen then
 			if from_bucket ~= to_bucket then
 				if from_bucket and from_bucket ~= '' then
 					redis.call('HINCRBY', bytes_key, 'acc_' .. from_bucket, -delta)
@@ -593,36 +633,60 @@ end
 local activeGen, gerr = recon_active_gen(KEYS[4])
 if gerr then return gerr end
 
-local curStreamBytes = get_bytes(KEYS[4], 'stream')
-local promoted = 0
-local promotedBytes = 0
+local planStreamBytes = get_bytes(KEYS[4], 'stream')
+local orphans = {}
+local toPromote = {}
 
+-- Phase 1: Decode and strictly validate every candidate due entry BEFORE mutating queue state.
 for _, id in ipairs(ids) do
 	local rawMeta = redis.call('HGET', KEYS[3], id)
 	if not rawMeta then
-		-- Orphan delayed member without metadata; remove cleanly.
-		redis.call('ZREM', KEYS[2], id)
+		orphans[#orphans + 1] = id
 	else
-		local m = cjson.decode(rawMeta)
+		local ok, m = pcall(cjson.decode, rawMeta)
+		if not ok or type(m) ~= 'table' then
+			return redis.error_reply('ERR corrupt metadata json for ' .. id)
+		end
 		local b = tonumber(m['payload_bytes']) or 0
-		if curStreamBytes + b > maxStreamBytes then
+		if planStreamBytes + b > maxStreamBytes then
 			break
 		end
-		local fromBucket = meta_bucket(m, 'scheduled')
-		local sid = redis.call('XADD', KEYS[1], '*', 'id', id)
-		redis.call('ZREM', KEYS[2], id)
-		m['bucket'] = 'stream'
-		m['stream_id'] = sid
-		m['dlq_id'] = ''
-		m['parked_reason'] = ''
-		m['parked_at_ms'] = 0
-		barrier_move_gen(KEYS[4], m, fromBucket, 'stream', b, activeGen)
-		redis.call('HSET', KEYS[3], id, cjson.encode(m))
-		move_bytes(KEYS[4], fromBucket, 'stream', b)
-		curStreamBytes = curStreamBytes + b
-		promoted = promoted + 1
-		promotedBytes = promotedBytes + b
+		local metaRG, rgErr = parse_meta_rg_strict(m, id, activeGen)
+		if rgErr then
+			return rgErr
+		end
+		toPromote[#toPromote + 1] = {
+			id = id,
+			m = m,
+			b = b,
+			fromBucket = meta_bucket(m, 'scheduled'),
+			metaRG = metaRG,
+		}
+		planStreamBytes = planStreamBytes + b
 	end
+end
+
+-- Phase 2: Apply validated orphan cleanup and promotions.
+for _, id in ipairs(orphans) do
+	redis.call('ZREM', KEYS[2], id)
+end
+
+local promoted = 0
+local promotedBytes = 0
+for _, item in ipairs(toPromote) do
+	local sid = redis.call('XADD', KEYS[1], '*', 'id', item.id)
+	redis.call('ZREM', KEYS[2], item.id)
+	local m = item.m
+	m['bucket'] = 'stream'
+	m['stream_id'] = sid
+	m['dlq_id'] = ''
+	m['parked_reason'] = ''
+	m['parked_at_ms'] = 0
+	barrier_move_gen(KEYS[4], m, item.fromBucket, 'stream', item.b, activeGen, item.metaRG)
+	redis.call('HSET', KEYS[3], item.id, cjson.encode(m))
+	move_bytes(KEYS[4], item.fromBucket, 'stream', item.b)
+	promoted = promoted + 1
+	promotedBytes = promotedBytes + item.b
 end
 
 return {promoted, promotedBytes}
@@ -665,7 +729,7 @@ if msgID ~= '' then
 	end
 end
 
-local activeGen, delArmed, delErr = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, msgID)
 if delErr then return delErr end
 if msgID ~= '' then
 	-- Delete payload BEFORE meta so interrupted deletion can never be mistaken for an active message.
@@ -675,7 +739,7 @@ redis.call('XACK', KEYS[1], group, sid)
 redis.call('XDEL', KEYS[1], sid)
 if msgID ~= '' then
 	redis.call('HDEL', KEYS[3], msgID)
-	barrier_del_commit(KEYS[4], m, bucket, b, activeGen, delArmed)
+	barrier_del_commit(KEYS[4], m, bucket, b, activeGen, delArmed, metaRG)
 	decr_bytes(KEYS[4], bucket, b)
 end
 return 1
@@ -701,13 +765,13 @@ if m['bucket'] ~= 'scheduled' then
 end
 
 local b = tonumber(m['payload_bytes']) or 0
-local activeGen, delArmed, delErr = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, msgID)
 if delErr then return delErr end
 -- Delete payload FIRST (memory-freeing): any partial cancel lacks payload and reconciles as deletion, never resurrection.
 redis.call('HDEL', KEYS[2], msgID)
 redis.call('ZREM', KEYS[1], msgID)
 redis.call('HDEL', KEYS[3], msgID)
-barrier_del_commit(KEYS[4], m, 'scheduled', b, activeGen, delArmed)
+barrier_del_commit(KEYS[4], m, 'scheduled', b, activeGen, delArmed, metaRG)
 decr_bytes(KEYS[4], 'scheduled', b)
 return 1
 `)
@@ -748,6 +812,8 @@ local curCount = redis.call('ZCARD', KEYS[2])
 local curSchedBytes = get_bytes(KEYS[4], 'scheduled')
 local activeGen, gerr = recon_active_gen(KEYS[4])
 if gerr then return gerr end
+local metaRG, rgErr = parse_meta_rg_strict(m, msgID, activeGen)
+if rgErr then return rgErr end
 if curCount >= maxDelayedCount or (curSchedBytes + b > maxDelayedBytes) then
 	-- Do NOT XACK/XDEL: mark parked_reason so recovery bypasses poison-pill MaxDeliveries.
 	m['parked_reason'] = 'retry_full'
@@ -769,7 +835,7 @@ m['dlq_id'] = ''
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
-barrier_move_gen(KEYS[4], m, fromBucket, 'scheduled', b, activeGen)
+barrier_move_gen(KEYS[4], m, fromBucket, 'scheduled', b, activeGen, metaRG)
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 move_bytes(KEYS[4], fromBucket, 'scheduled', b)
 return 1
@@ -811,6 +877,8 @@ local curDLQCount = redis.call('XLEN', KEYS[2])
 local curDLQBytes = get_bytes(KEYS[4], 'dlq')
 local activeGen, gerr = recon_active_gen(KEYS[4])
 if gerr then return gerr end
+local metaRG, rgErr = parse_meta_rg_strict(m, msgID, activeGen)
+if rgErr then return rgErr end
 if curDLQCount >= dlqMaxEntries or (curDLQBytes + b > maxDLQBytes) then
 	-- Do NOT XACK/XDEL or trim older DLQ entries: park safely in PEL.
 	m['parked_reason'] = 'dlq_full'
@@ -832,7 +900,7 @@ m['dlq_id'] = did
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
-barrier_move_gen(KEYS[4], m, fromBucket, 'dlq', b, activeGen)
+barrier_move_gen(KEYS[4], m, fromBucket, 'dlq', b, activeGen, metaRG)
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 move_bytes(KEYS[4], fromBucket, 'dlq', b)
 return 1
@@ -891,6 +959,8 @@ if redis.call('XLEN', KEYS[2]) >= readyCap or (get_bytes(KEYS[4], 'stream') + b 
 end
 local activeGen, gerr = recon_active_gen(KEYS[4])
 if gerr then return gerr end
+local metaRG, rgErr = parse_meta_rg_strict(m, msgID, activeGen)
+if rgErr then return rgErr end
 
 local sid = redis.call('XADD', KEYS[2], '*', 'id', msgID)
 redis.call('XDEL', KEYS[1], did)
@@ -903,7 +973,7 @@ m['dlq_id'] = ''
 m['parked_reason'] = ''
 m['parked_dlq_reason'] = ''
 m['parked_at_ms'] = 0
-barrier_move_gen(KEYS[4], m, fromBucket, 'stream', b, activeGen)
+barrier_move_gen(KEYS[4], m, fromBucket, 'stream', b, activeGen, metaRG)
 redis.call('HSET', KEYS[3], msgID, cjson.encode(m))
 move_bytes(KEYS[4], fromBucket, 'stream', b)
 return 1
@@ -935,7 +1005,7 @@ if msgID ~= '' then
 	end
 end
 
-local activeGen, delArmed, delErr = barrier_del_begin(KEYS[4], m)
+local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, msgID)
 if delErr then return delErr end
 if msgID ~= '' then
 	-- Delete payload FIRST so an interrupted purge never leaves a resurrectable payload.
@@ -944,7 +1014,7 @@ end
 redis.call('XDEL', KEYS[1], did)
 if msgID ~= '' then
 	redis.call('HDEL', KEYS[3], msgID)
-	barrier_del_commit(KEYS[4], m, bucket, b, activeGen, delArmed)
+	barrier_del_commit(KEYS[4], m, bucket, b, activeGen, delArmed, metaRG)
 	decr_bytes(KEYS[4], bucket, b)
 end
 return 1
@@ -1465,34 +1535,51 @@ if mode == 'chunk' then
 			'recon_owner', '')
 		return -2
 	end
+	-- Phase 1: Decode and strictly validate ALL entries in the chunk (max 64 IDs) BEFORE mutating
+	-- any metadata, heartbeat, or accumulator so an invalid/out-of-range/future m['rg'] can NEVER
+	-- silently skip a live message or leave half-tagged chunk state.
+	local toSweep = {}
+	for i = 4, #ARGV do
+		local id = ARGV[i]
+		local raw = redis.call('HGET', KEYS[1], id)
+		if raw then
+			local ok, m = pcall(cjson.decode, raw)
+			if not ok or type(m) ~= 'table' then
+				return redis.error_reply('ERR corrupt metadata json for ' .. id)
+			end
+			local rg, rgErr = parse_meta_rg_strict(m, id, gen)
+			if rgErr then
+				return rgErr
+			end
+			if rg < gen then
+				toSweep[#toSweep + 1] = {id = id, m = m}
+			end
+		end
+	end
+
+	-- Phase 2: Refresh sweep heartbeat and apply validated generation tags and accumulator deltas.
 	redis.call('HSET', KEYS[2], 'recon_heartbeat_ms', format_coord_int(redis_now_ms()))
 	local genStr = format_coord_int(gen)
 	local dStream = 0
 	local dSched = 0
 	local dDLQ = 0
 	local swept = 0
-	for i = 4, #ARGV do
-		local id = ARGV[i]
-		local raw = redis.call('HGET', KEYS[1], id)
-		if raw then
-			local ok, m = pcall(cjson.decode, raw)
-			if ok and type(m) == 'table' and (tonumber(m['rg'] or '0') or 0) < gen then
-				m['rg'] = genStr
-				redis.call('HSET', KEYS[1], id, cjson.encode(m))
-				local pb = tonumber(m['payload_bytes']) or 0
-				local bucket = m['bucket']
-				if pb > 0 then
-					if bucket == 'stream' then
-						dStream = dStream + pb
-					elseif bucket == 'scheduled' then
-						dSched = dSched + pb
-					elseif bucket == 'dlq' then
-						dDLQ = dDLQ + pb
-					end
-				end
-				swept = swept + 1
+	for _, item in ipairs(toSweep) do
+		local m = item.m
+		m['rg'] = genStr
+		redis.call('HSET', KEYS[1], item.id, cjson.encode(m))
+		local pb = tonumber(m['payload_bytes']) or 0
+		local bucket = m['bucket']
+		if pb > 0 then
+			if bucket == 'stream' then
+				dStream = dStream + pb
+			elseif bucket == 'scheduled' then
+				dSched = dSched + pb
+			elseif bucket == 'dlq' then
+				dDLQ = dDLQ + pb
 			end
 		end
+		swept = swept + 1
 	end
 	if dStream > 0 then
 		redis.call('HINCRBY', KEYS[2], 'acc_stream', dStream)

@@ -6051,6 +6051,385 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			})
 		}
 	})
+
+	// 7. Rev 11 Finding: Strict per-message meta.rg validation in Lua across reconcileBytesScript('chunk'),
+	//    barrier_move_gen (promoteDue, nackRetry, nackDLQ, replayDLQ), and barrier_del_begin/commit
+	//    (ackStream, cancelScheduled, purgeDLQ) — invalid/out-of-range/future rg MUST NEVER silently
+	//    skip a live message or understate aggregate bytes.
+	t.Run("meta_rg_strict_validation_sweep_and_barriers", func(t *testing.T) {
+		setMetaRawRG := func(t *testing.T, b *RedisBuffer, msgID string, rawRG string, includeRG bool) {
+			t.Helper()
+			curRaw, err := b.client.HGet(ctx, b.keys.meta, msgID).Result()
+			if err != nil {
+				t.Fatalf("HGet meta %s: %v", msgID, err)
+			}
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(curRaw), &obj); err != nil {
+				t.Fatalf("Unmarshal meta map %s: %v", msgID, err)
+			}
+			if includeRG {
+				obj["rg"] = json.RawMessage(rawRG)
+			} else {
+				delete(obj, "rg")
+			}
+			updated, err := json.Marshal(obj)
+			if err != nil {
+				t.Fatalf("Marshal meta map %s: %v", msgID, err)
+			}
+			if err := b.client.HSet(ctx, b.keys.meta, msgID, string(updated)).Err(); err != nil {
+				t.Fatalf("HSet meta %s: %v", msgID, err)
+			}
+		}
+
+		// 7A. Valid meta.rg representations (missing, null, decimal string, legacy JSON number)
+		//     all process cleanly during chunked sweep AND active-gen write barriers.
+		t.Run("valid_missing_string_and_legacy_numeric_rg_processed_accurately", func(t *testing.T) {
+			b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_rg_valid"), RedisBufferOptions{
+				MaxAttempts:     3,
+				ClaimMinIdle:    5 * time.Second,
+				PromoteInterval: 10 * time.Minute,
+			})
+
+			mMissing := sampleTestMsg("rg_missing", 210)
+			mNull := sampleTestMsg("rg_null", 220)
+			mStr := sampleTestMsg("rg_valid_str", 230)
+			mLegacy := sampleTestMsg("rg_valid_legacy_num", 240)
+			for _, m := range []*Message{mMissing, mNull, mStr, mLegacy} {
+				if err := b.Enqueue(ctx, m); err != nil {
+					t.Fatalf("Enqueue %s: %v", m.ID, err)
+				}
+			}
+
+			var wantTotal int64
+			for _, m := range []*Message{mMissing, mNull, mStr, mLegacy} {
+				rawM, _ := b.client.HGet(ctx, b.keys.meta, m.ID).Result()
+				var mm redisMessageMeta
+				if err := json.Unmarshal([]byte(rawM), &mm); err != nil {
+					t.Fatalf("Unmarshal %s: %v", m.ID, err)
+				}
+				wantTotal += mm.PayloadBytes
+			}
+
+			setMetaRawRG(t, b, mMissing.ID, "", false)
+			setMetaRawRG(t, b, mNull.ID, `null`, true)
+			setMetaRawRG(t, b, mStr.ID, `"2"`, true)
+			setMetaRawRG(t, b, mLegacy.ID, `2`, true)
+			_ = b.client.HSet(ctx, b.keys.bytes, "stream", "99999", "recon_gen", "4").Err()
+
+			if _, err := b.Reconcile(ctx); err != nil {
+				t.Fatalf("Reconcile with valid missing/null/string/legacy-num rg failed: %v", err)
+			}
+			if got := getRedisBucketBytes(t, b, "stream"); got != wantTotal {
+				t.Fatalf("expected exact sum of all 4 live messages (%d), got %d", wantTotal, got)
+			}
+			for _, id := range []string{mMissing.ID, mNull.ID, mStr.ID, mLegacy.ID} {
+				rawM, _ := b.client.HGet(ctx, b.keys.meta, id).Result()
+				var mm redisMessageMeta
+				if err := json.Unmarshal([]byte(rawM), &mm); err != nil {
+					t.Fatalf("Unmarshal post-sweep %s: %v", id, err)
+				}
+				if mm.ReconGen != 5 {
+					t.Fatalf("expected %s rg upgraded to 5, got %d", id, mm.ReconGen)
+				}
+			}
+
+			// Verify BOTH valid decimal string AND legacy numeric active-gen equality in barrier_del_commit
+			// and barrier_move_gen during an active sweep (gen=6): Ack mMissing (string "6") and
+			// Nack-retry mNull (legacy numeric 6), then finish sweep -> exact remaining bytes!
+			g1, err := b.Dequeue(ctx)
+			if err != nil {
+				t.Fatalf("Dequeue g1: %v", err)
+			}
+			g2, err := b.Dequeue(ctx)
+			if err != nil {
+				t.Fatalf("Dequeue g2: %v", err)
+			}
+			startRes, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"start", b.consumerName, int64(15000),
+			).Int64Slice()
+			if err != nil || len(startRes) < 2 || startRes[0] != 1 || startRes[1] != 6 {
+				t.Fatalf("start gen=6: res=%v err=%v", startRes, err)
+			}
+			swept, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"chunk", int64(6), b.consumerName, mMissing.ID, mNull.ID, mStr.ID, mLegacy.ID,
+			).Int64()
+			if err != nil || swept != 4 {
+				t.Fatalf("chunk gen=6: swept=%d err=%v", swept, err)
+			}
+			// Set g2's rg to legacy numeric 6 while g1 keeps decimal string "6".
+			setMetaRawRG(t, b, g2.ID, `6`, true)
+			var bG1, bG2 int64
+			for _, pair := range []struct {
+				id  string
+				dst *int64
+			}{{g1.ID, &bG1}, {g2.ID, &bG2}} {
+				rawM, _ := b.client.HGet(ctx, b.keys.meta, pair.id).Result()
+				var mm redisMessageMeta
+				_ = json.Unmarshal([]byte(rawM), &mm)
+				*pair.dst = mm.PayloadBytes
+			}
+
+			if err := b.Ack(ctx, g1.ReceiptID()); err != nil {
+				t.Fatalf("Ack g1 during gen=6: %v", err)
+			}
+			if err := b.Nack(ctx, g2.ReceiptID(), errors.New("451 temp")); err != nil {
+				t.Fatalf("Nack retry g2 (legacy numeric rg=6) during gen=6: %v", err)
+			}
+			if _, err := reconcileBytesScript.Run(ctx, b.client,
+				[]string{b.keys.meta, b.keys.bytes},
+				"finish", int64(6), b.consumerName,
+			).Int64(); err != nil {
+				t.Fatalf("finish gen=6: %v", err)
+			}
+			if gotS := getRedisBucketBytes(t, b, "stream"); gotS != wantTotal-bG1-bG2 {
+				t.Fatalf("stream bytes mismatch after active-gen string+legacy barriers: got=%d want=%d", gotS, wantTotal-bG1-bG2)
+			}
+			if gotSc := getRedisBucketBytes(t, b, "scheduled"); gotSc != bG2 {
+				t.Fatalf("scheduled bytes mismatch after legacy numeric barrier_move_gen: got=%d want=%d", gotSc, bG2)
+			}
+		})
+
+		// 7B. Invalid, out-of-range (>= 2^53), negative, malformed, or future meta.rg MUST NEVER
+		//     silently skip a live message during a byte sweep (fails closed in Reconcile, reconcileBytes,
+		//     and startup NewRedisBufferWithOptions without overwriting aggregate bytes).
+		invalidRGCases := []struct {
+			name  string
+			rawRG string
+		}{
+			{"str_2pow53", `"9007199254740992"`},
+			{"num_2pow53", `9007199254740992`},
+			{"str_2pow53_plus_1", `"9007199254740993"`},
+			{"num_2pow53_plus_1", `9007199254740993`},
+			{"str_invalid", `"invalid"`},
+			{"str_negative_1", `"-1"`},
+			{"num_negative_1", `-1`},
+			{"str_empty", `""`},
+			{"num_float", `1.5`},
+			{"bool_true", `true`},
+			{"future_gen_gt_active", `"9007199254740991"`},
+		}
+
+		for _, tc := range invalidRGCases {
+			t.Run("sweep_rejects_"+tc.name, func(t *testing.T) {
+				ns := uniqueTestNamespace(t, "rt05k_rg_bad_"+tc.name)
+				b := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				})
+				mHealthy := sampleTestMsg("rg_healthy_peer", 260)
+				mBad := sampleTestMsg("rg_corrupt_target", 520)
+				if err := b.Enqueue(ctx, mHealthy); err != nil {
+					t.Fatalf("Enqueue mHealthy: %v", err)
+				}
+				if err := b.Enqueue(ctx, mBad); err != nil {
+					t.Fatalf("Enqueue mBad: %v", err)
+				}
+				var bHealthy, bBad int64
+				for _, pair := range []struct {
+					id  string
+					dst *int64
+				}{{mHealthy.ID, &bHealthy}, {mBad.ID, &bBad}} {
+					rawM, _ := b.client.HGet(ctx, b.keys.meta, pair.id).Result()
+					var mm redisMessageMeta
+					_ = json.Unmarshal([]byte(rawM), &mm)
+					*pair.dst = mm.PayloadBytes
+				}
+
+				setMetaRawRG(t, b, mBad.ID, tc.rawRG, true)
+				badMetaSnapshot, _ := b.client.HGet(ctx, b.keys.meta, mBad.ID).Result()
+				_ = b.client.HSet(ctx, b.keys.bytes, "stream", "77777").Err()
+
+				// 1. Direct Reconcile() MUST fail closed (never silently skipping mBad or committing bHealthy only!).
+				if _, err := b.Reconcile(ctx); err == nil || !strings.Contains(err.Error(), "corrupt metadata field rg") {
+					t.Fatalf("Reconcile() must fail closed on rg=%s, got err=%v", tc.rawRG, err)
+				}
+				if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 77777 {
+					t.Fatalf("Reconcile() overwrote stream bytes despite corrupt rg=%s: got=%d (understated=%d) want=77777",
+						tc.rawRG, gotB, bHealthy)
+				}
+				if inProg, _ := b.client.HGet(ctx, b.keys.bytes, "recon_in_progress").Result(); inProg != "0" {
+					t.Fatalf("expected failed chunk sweep to abort cleanly (recon_in_progress=0), got %q", inProg)
+				}
+				if curBadMeta, _ := b.client.HGet(ctx, b.keys.meta, mBad.ID).Result(); curBadMeta != badMetaSnapshot {
+					t.Fatalf("corrupt mBad metadata was altered: got=%s want=%s", curBadMeta, badMetaSnapshot)
+				}
+
+				// 2. Direct reconcileBytes() MUST also fail closed and leave healthy peer untagged in the aborted chunk.
+				if _, err := b.reconcileBytes(ctx, true); err == nil || !strings.Contains(err.Error(), "corrupt metadata field rg") {
+					t.Fatalf("reconcileBytes() must fail closed on rg=%s, got err=%v", tc.rawRG, err)
+				}
+				if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 77777 {
+					t.Fatalf("reconcileBytes() committed bytes despite corrupt rg=%s: got=%d want=77777", tc.rawRG, gotB)
+				}
+
+				// 3. Startup NewRedisBufferWithOptions MUST fail closed on corrupt meta.rg!
+				if badInst, err := NewRedisBufferWithOptions(u, ns, "relay_workers", RedisBufferOptions{
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				}); err == nil {
+					_ = badInst.Close()
+					t.Fatalf("expected startup NewRedisBufferWithOptions to fail closed on meta.rg=%s", tc.rawRG)
+				} else if !strings.Contains(err.Error(), "corrupt metadata field rg") {
+					t.Fatalf("expected corrupt metadata field rg on startup, got %v", err)
+				}
+
+				// 4. Operator strips corrupt rg -> Reconcile() succeeds and commits EXACT bHealthy + bBad!
+				setMetaRawRG(t, b, mBad.ID, "", false)
+				if _, err := b.Reconcile(ctx); err != nil {
+					t.Fatalf("Reconcile after repairing rg=%s failed: %v", tc.rawRG, err)
+				}
+				if gotB := getRedisBucketBytes(t, b, "stream"); gotB != bHealthy+bBad {
+					t.Fatalf("expected exact total bytes=%d after operator repair, got %d", bHealthy+bBad, gotB)
+				}
+			})
+		}
+
+		// 7C. Invalid/out-of-range/future meta.rg across barrier_del_begin/commit and barrier_move_gen
+		//     (Ack, CancelScheduled, PurgeDLQ, Nack-retry, Nack-DLQ, ReplayDLQ, and batched promoteDue)
+		//     MUST fail closed BEFORE mutating payloads, queues, metadata, or recon_del_dirty!
+		barrierRGCases := []struct {
+			name  string
+			rawRG string
+		}{
+			{"str_2pow53", `"9007199254740992"`},
+			{"num_2pow53_plus_1", `9007199254740993`},
+			{"str_invalid", `"invalid"`},
+			{"num_negative_1", `-1`},
+			{"future_gen_gt_active", `"9007199254740991"`},
+		}
+
+		for _, tc := range barrierRGCases {
+			t.Run("barriers_reject_"+tc.name, func(t *testing.T) {
+				b := newTestRedisBuffer(t, u, uniqueTestNamespace(t, "rt05k_rg_bar_"+tc.name), RedisBufferOptions{
+					MaxAttempts:     3,
+					ClaimMinIdle:    5 * time.Second,
+					PromoteInterval: 10 * time.Minute,
+				})
+
+				// Seed: in-flight stream item, 2 due scheduled items (1 healthy + 1 corrupt rg), and 1 DLQ item.
+				mInFlight := sampleTestMsg("bar_inflight", 240)
+				if err := b.Enqueue(ctx, mInFlight); err != nil {
+					t.Fatalf("Enqueue mInFlight: %v", err)
+				}
+				gotInFlight, err := b.Dequeue(ctx)
+				if err != nil {
+					t.Fatalf("Dequeue mInFlight: %v", err)
+				}
+
+				mSchedOK := sampleTestMsg("bar_sched_ok", 200)
+				mSchedOK.SendAt = time.Now().UTC().Add(80 * time.Millisecond)
+				mSchedBad := sampleTestMsg("bar_sched_bad", 210)
+				mSchedBad.SendAt = time.Now().UTC().Add(90 * time.Millisecond)
+				if err := b.Enqueue(ctx, mSchedOK); err != nil {
+					t.Fatalf("Enqueue mSchedOK: %v", err)
+				}
+				if err := b.Enqueue(ctx, mSchedBad); err != nil {
+					t.Fatalf("Enqueue mSchedBad: %v", err)
+				}
+				time.Sleep(120 * time.Millisecond)
+
+				mDLQ := sampleTestMsg("bar_dlq", 230)
+				if err := b.Enqueue(ctx, mDLQ); err != nil {
+					t.Fatalf("Enqueue mDLQ: %v", err)
+				}
+				gotDLQ, err := b.Dequeue(ctx)
+				if err != nil {
+					t.Fatalf("Dequeue mDLQ: %v", err)
+				}
+				if err := b.Nack(ctx, gotDLQ.ReceiptID(), MarkPermanent(errors.New("550 perm"))); !IsPermanent(err) {
+					t.Fatalf("Nack perm mDLQ: %v", err)
+				}
+				dlqList, err := b.ListDLQ(ctx, 10)
+				if err != nil || len(dlqList) != 1 {
+					t.Fatalf("ListDLQ: %+v err=%v", dlqList, err)
+				}
+				dlqStreamID := dlqList[0].DLQStreamID
+
+				streamLenBefore, _ := b.client.XLen(ctx, b.keys.stream).Result()
+				delayedCardBefore, _ := b.client.ZCard(ctx, b.keys.delayed).Result()
+				dlqLenBefore, _ := b.client.XLen(ctx, b.keys.dlq).Result()
+
+				// Start a healthy active sweep (gen=1), then corrupt meta.rg on the target entries!
+				startRes, err := reconcileBytesScript.Run(ctx, b.client,
+					[]string{b.keys.meta, b.keys.bytes},
+					"start", b.consumerName, int64(15000),
+				).Int64Slice()
+				if err != nil || len(startRes) < 2 || startRes[0] != 1 {
+					t.Fatalf("start sweep: res=%v err=%v", startRes, err)
+				}
+				setMetaRawRG(t, b, mInFlight.ID, tc.rawRG, true)
+				setMetaRawRG(t, b, mSchedBad.ID, tc.rawRG, true)
+				setMetaRawRG(t, b, mDLQ.ID, tc.rawRG, true)
+
+				assertCorruptRG := func(op string, err error) {
+					t.Helper()
+					if err == nil || !strings.Contains(err.Error(), "corrupt metadata field rg") {
+						t.Fatalf("%s must fail closed with corrupt metadata field rg on rg=%s, got err=%v", op, tc.rawRG, err)
+					}
+				}
+
+				// 1. Ack (barrier_del_begin/commit) fails BEFORE dirty++ or deleting payload/meta.
+				assertCorruptRG("Ack(stream)", b.Ack(ctx, gotInFlight.ReceiptID()))
+				if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); d != "0" {
+					t.Fatalf("Ack mutated recon_del_dirty=%q despite corrupt rg=%s", d, tc.rawRG)
+				}
+				if ex, _ := b.client.HExists(ctx, b.keys.payloads, mInFlight.ID).Result(); !ex {
+					t.Fatalf("Ack deleted payload despite corrupt rg=%s", tc.rawRG)
+				}
+
+				// 2. CancelScheduled (barrier_del_begin/commit) fails BEFORE dirty++ or deleting payload/delayed/meta.
+				assertCorruptRG("CancelScheduled", b.Ack(ctx, mSchedBad.ID))
+				if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); d != "0" {
+					t.Fatalf("CancelScheduled mutated recon_del_dirty=%q despite corrupt rg=%s", d, tc.rawRG)
+				}
+				if ex, _ := b.client.HExists(ctx, b.keys.payloads, mSchedBad.ID).Result(); !ex {
+					t.Fatalf("CancelScheduled deleted payload despite corrupt rg=%s", tc.rawRG)
+				}
+
+				// 3. PurgeDLQEntry (barrier_del_begin/commit) fails BEFORE dirty++ or deleting DLQ/payload/meta.
+				assertCorruptRG("PurgeDLQEntry", b.PurgeDLQEntry(ctx, dlqStreamID))
+				if d, _ := b.client.HGet(ctx, b.keys.bytes, "recon_del_dirty").Result(); d != "0" {
+					t.Fatalf("PurgeDLQEntry mutated recon_del_dirty=%q despite corrupt rg=%s", d, tc.rawRG)
+				}
+				if ex, _ := b.client.HExists(ctx, b.keys.payloads, mDLQ.ID).Result(); !ex {
+					t.Fatalf("PurgeDLQEntry deleted payload despite corrupt rg=%s", tc.rawRG)
+				}
+
+				// 4. Nack retry (barrier_move_gen) fails BEFORE moving to delayed or modifying PEL.
+				assertCorruptRG("Nack(retry)", b.Nack(ctx, gotInFlight.ReceiptID(), errors.New("451 temp")))
+				if _, zErr := b.client.ZScore(ctx, b.keys.delayed, mInFlight.ID).Result(); !errors.Is(zErr, redis.Nil) {
+					t.Fatalf("Nack(retry) moved entry to delayed despite corrupt rg=%s", tc.rawRG)
+				}
+
+				// 5. Nack DLQ (barrier_move_gen) fails BEFORE adding to DLQ or modifying PEL.
+				assertCorruptRG("Nack(DLQ)", b.Nack(ctx, gotInFlight.ReceiptID(), MarkPermanent(errors.New("550 perm"))))
+
+				// 6. ReplayDLQ (barrier_move_gen) fails BEFORE adding to stream or removing from DLQ.
+				assertCorruptRG("ReplayDLQ", b.ReplayDLQ(ctx, dlqStreamID))
+
+				// 7. promoteDueScript (two-phase batch with 1 healthy + 1 corrupt rg) fails with ZERO items promoted!
+				_, pErr := promoteDueScript.Run(ctx, b.client,
+					[]string{b.keys.stream, b.keys.delayed, b.keys.meta, b.keys.bytes},
+					time.Now().UTC().UnixMilli(), b.readyCapacity, b.maxStreamBytes, b.promoteBatchSize,
+				).Int64Slice()
+				assertCorruptRG("promoteDueScript", pErr)
+
+				// Global invariant: NOT A SINGLE queue cardinality changed across all 7 failed barrier calls!
+				if gotSL, _ := b.client.XLen(ctx, b.keys.stream).Result(); gotSL != streamLenBefore {
+					t.Fatalf("stream XLEN mutated on corrupt rg=%s: before=%d after=%d", tc.rawRG, streamLenBefore, gotSL)
+				}
+				if gotDC, _ := b.client.ZCard(ctx, b.keys.delayed).Result(); gotDC != delayedCardBefore {
+					t.Fatalf("delayed ZCARD mutated on corrupt rg=%s (healthy mSchedOK must not partially promote!): before=%d after=%d",
+						tc.rawRG, delayedCardBefore, gotDC)
+				}
+				if gotDL, _ := b.client.XLen(ctx, b.keys.dlq).Result(); gotDL != dlqLenBefore {
+					t.Fatalf("dlq XLEN mutated on corrupt rg=%s: before=%d after=%d", tc.rawRG, dlqLenBefore, gotDL)
+				}
+			})
+		}
+	})
 }
 
 // ── Realistic-Size Performance Benchmarks ─────────────────────────────────────
