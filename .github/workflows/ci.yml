@@ -89,8 +89,12 @@ jobs:
             127.0.0.1:17001 127.0.0.1:17002 127.0.0.1:17003 \
             127.0.0.1:17004 127.0.0.1:17005 127.0.0.1:17006 \
             --cluster-replicas 1 --cluster-yes >/dev/null
-          for i in $(seq 1 40); do
-            if docker exec ci-rc-1 redis-cli -h 127.0.0.1 -p 17001 cluster info 2>/dev/null | grep -q "cluster_state:ok"; then break; fi
+          for i in $(seq 1 60); do
+            if docker exec ci-rc-1 redis-cli -h 127.0.0.1 -p 17001 cluster info 2>/dev/null | grep -q "cluster_state:ok" && \
+               [ "$(docker exec ci-rc-1 redis-cli -h 127.0.0.1 -p 17001 cluster nodes 2>/dev/null | grep -c ' slave ')" -eq 3 ] && \
+               docker exec ci-rc-1 redis-cli --cluster check 127.0.0.1:17001 >/dev/null 2>&1; then
+              break
+            fi
             sleep 0.25
           done
 

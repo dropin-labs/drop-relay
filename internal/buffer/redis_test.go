@@ -2385,9 +2385,18 @@ func TestRedisBuffer_ClusterPrimaryFailover_RT04b(t *testing.T) {
 		return "", ""
 	}
 
-	oldPrimary, replicaAddr := findSlotOwner()
+	var oldPrimary, replicaAddr string
+	repDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(repDeadline) {
+		clusterClient.ReloadState(ctx)
+		oldPrimary, replicaAddr = findSlotOwner()
+		if replicaAddr != "" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if replicaAddr == "" {
-		t.Fatalf("Cluster slot %d has no replica (6-node cluster with --cluster-replicas 1 required)", b.keys.slot)
+		t.Fatalf("Cluster slot %d has no replica after waiting (6-node cluster with --cluster-replicas 1 required)", b.keys.slot)
 	}
 	t.Logf("Triggering coordinated CLUSTER FAILOVER for slot %d: oldPrimary=%s -> replica=%s", b.keys.slot, oldPrimary, replicaAddr)
 
