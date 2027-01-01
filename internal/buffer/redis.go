@@ -286,7 +286,8 @@ local function invalidate_active_recon(bytes_key)
 		redis.call('HSET', bytes_key,
 			'recon_gen', tostring(gen + 1),
 			'recon_in_progress', '0',
-			'recon_owner', '')
+			'recon_owner', '',
+			'recon_del_dirty', '0')
 	end
 end
 
@@ -298,12 +299,29 @@ local function barrier_add(bytes_key, m, bucket, delta)
 	end
 end
 
-local function barrier_del(bytes_key, m, bucket, delta)
+-- Failure-safe two-phase deletion barrier bracket for terminal deletions (Ack, CancelScheduled, PurgeDLQ).
+-- Arming recon_del_dirty BEFORE any destructive mutation and disarming it ONLY AFTER the active sweep
+-- accumulator (acc_<bucket>) is adjusted guarantees that a partial Lua failure at ANY point in the
+-- deletion — whether before deleting payload/meta or between deleting meta and adjusting acc_<bucket> —
+-- leaves recon_del_dirty > 0 so the active sweep MUST invalidate and restart from ground-truth metadata
+-- rather than committing overstated or understated totals.
+local function barrier_del_begin(bytes_key, m)
+	if not m then
+		return 0
+	end
 	local gen = recon_active_gen(bytes_key)
-	if gen > 0 and delta and delta > 0 and bucket and bucket ~= '' then
-		if tonumber(m['rg'] or '0') == gen then
+	if gen > 0 then
+		redis.call('HINCRBY', bytes_key, 'recon_del_dirty', 1)
+	end
+	return gen
+end
+
+local function barrier_del_commit(bytes_key, m, bucket, delta, active_gen)
+	if active_gen and active_gen > 0 then
+		if m and delta and delta > 0 and bucket and bucket ~= '' and tonumber(m['rg'] or '0') == active_gen then
 			redis.call('HINCRBY', bytes_key, 'acc_' .. bucket, -delta)
 		end
+		redis.call('HINCRBY', bytes_key, 'recon_del_dirty', -1)
 	end
 end
 
@@ -525,15 +543,16 @@ if msgID ~= '' then
 	end
 end
 
-redis.call('XACK', KEYS[1], group, sid)
-redis.call('XDEL', KEYS[1], sid)
+local activeGen = barrier_del_begin(KEYS[4], m)
 if msgID ~= '' then
 	-- Delete payload BEFORE meta so interrupted deletion can never be mistaken for an active message.
 	redis.call('HDEL', KEYS[2], msgID)
+end
+redis.call('XACK', KEYS[1], group, sid)
+redis.call('XDEL', KEYS[1], sid)
+if msgID ~= '' then
 	redis.call('HDEL', KEYS[3], msgID)
-	if m then
-		barrier_del(KEYS[4], m, bucket, b)
-	end
+	barrier_del_commit(KEYS[4], m, bucket, b, activeGen)
 	decr_bytes(KEYS[4], bucket, b)
 end
 return 1
@@ -559,11 +578,12 @@ if m['bucket'] ~= 'scheduled' then
 end
 
 local b = tonumber(m['payload_bytes']) or 0
+local activeGen = barrier_del_begin(KEYS[4], m)
 -- Delete payload FIRST (memory-freeing): any partial cancel lacks payload and reconciles as deletion, never resurrection.
 redis.call('HDEL', KEYS[2], msgID)
 redis.call('ZREM', KEYS[1], msgID)
 redis.call('HDEL', KEYS[3], msgID)
-barrier_del(KEYS[4], m, 'scheduled', b)
+barrier_del_commit(KEYS[4], m, 'scheduled', b, activeGen)
 decr_bytes(KEYS[4], 'scheduled', b)
 return 1
 `)
@@ -785,13 +805,15 @@ if msgID ~= '' then
 	end
 end
 
+local activeGen = barrier_del_begin(KEYS[4], m)
+if msgID ~= '' then
+	-- Delete payload FIRST so an interrupted purge never leaves a resurrectable payload.
+	redis.call('HDEL', KEYS[2], msgID)
+end
 redis.call('XDEL', KEYS[1], did)
 if msgID ~= '' then
-	redis.call('HDEL', KEYS[2], msgID)
 	redis.call('HDEL', KEYS[3], msgID)
-	if m then
-		barrier_del(KEYS[4], m, bucket, b)
-	end
+	barrier_del_commit(KEYS[4], m, bucket, b, activeGen)
 	decr_bytes(KEYS[4], bucket, b)
 end
 return 1
@@ -1185,8 +1207,9 @@ if mode == 'start' then
 	if redis.call('HGET', KEYS[2], 'recon_in_progress') == '1' then
 		local curGen = tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0
 		local hb = tonumber(redis.call('HGET', KEYS[2], 'recon_heartbeat_ms') or '0') or 0
+		local dirty = tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0
 		local ageMs = nowMs - hb
-		if curGen > 0 and ageMs < leaseTTLMs then
+		if curGen > 0 and ageMs < leaseTTLMs and dirty == 0 then
 			local remMs = leaseTTLMs - ageMs
 			if remMs < 1 then remMs = 1 end
 			return {0, curGen, remMs}
@@ -1199,6 +1222,7 @@ if mode == 'start' then
 		'recon_owner', owner,
 		'recon_started_ms', tostring(nowMs),
 		'recon_heartbeat_ms', tostring(nowMs),
+		'recon_del_dirty', '0',
 		'acc_stream', '0',
 		'acc_scheduled', '0',
 		'acc_dlq', '0')
@@ -1215,6 +1239,16 @@ if mode == 'chunk' then
 	if redis.call('HGET', KEYS[2], 'recon_in_progress') ~= '1'
 		or (tonumber(redis.call('HGET', KEYS[2], 'recon_gen') or '0') or 0) ~= gen
 		or (redis.call('HGET', KEYS[2], 'recon_owner') or '') ~= owner then
+		return -1
+	end
+	if (tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0) > 0 then
+		-- A terminal deletion script (Ack/CancelScheduled/PurgeDLQ) failed mid-flight during this
+		-- generation before disarming recon_del_dirty; invalidate immediately so stale totals never commit.
+		redis.call('HSET', KEYS[2],
+			'recon_gen', tostring(gen + 1),
+			'recon_in_progress', '0',
+			'recon_owner', '',
+			'recon_del_dirty', '0')
 		return -1
 	end
 	redis.call('HSET', KEYS[2], 'recon_heartbeat_ms', tostring(redis_now_ms()))
@@ -1265,6 +1299,15 @@ if mode == 'finish' then
 		or (redis.call('HGET', KEYS[2], 'recon_owner') or '') ~= owner then
 		return -1
 	end
+	if (tonumber(redis.call('HGET', KEYS[2], 'recon_del_dirty') or '0') or 0) > 0 then
+		-- Refuse to commit potentially overstated/understated accumulators after a partial deletion failure.
+		redis.call('HSET', KEYS[2],
+			'recon_gen', tostring(gen + 1),
+			'recon_in_progress', '0',
+			'recon_owner', '',
+			'recon_del_dirty', '0')
+		return -1
+	end
 	local accStream = tonumber(redis.call('HGET', KEYS[2], 'acc_stream') or '0') or 0
 	local accSched = tonumber(redis.call('HGET', KEYS[2], 'acc_scheduled') or '0') or 0
 	local accDLQ = tonumber(redis.call('HGET', KEYS[2], 'acc_dlq') or '0') or 0
@@ -1299,7 +1342,8 @@ if mode == 'abort' then
 		and (redis.call('HGET', KEYS[2], 'recon_owner') or '') == owner then
 		redis.call('HSET', KEYS[2],
 			'recon_in_progress', '0',
-			'recon_owner', '')
+			'recon_owner', '',
+			'recon_del_dirty', '0')
 		return 1
 	end
 	return 0
@@ -2977,7 +3021,7 @@ func (b *RedisBuffer) waitForPeerReconcile(ctx context.Context, targetGen int64,
 
 	for {
 		vals, err := b.client.HMGet(ctx, b.keys.bytes,
-			"recon_in_progress", "recon_gen", "recon_completed_gen", "recon_heartbeat_ms",
+			"recon_in_progress", "recon_gen", "recon_completed_gen", "recon_heartbeat_ms", "recon_del_dirty",
 		).Result()
 		if err != nil {
 			return false, err
@@ -3001,12 +3045,13 @@ func (b *RedisBuffer) waitForPeerReconcile(ctx context.Context, targetGen int64,
 		curGen := intAt(1)
 		completedGen := intAt(2)
 		hb := strAt(3)
+		delDirty := intAt(4)
 
 		if completedGen >= targetGen {
 			return true, nil
 		}
-		if inProg != "1" {
-			// Sweep aborted or invalidated by reconcileEntryScript without completing.
+		if inProg != "1" || delDirty > 0 {
+			// Sweep aborted, invalidated by reconcileEntryScript, or tainted by a partial deletion failure.
 			return false, nil
 		}
 		if curGen > targetGen {

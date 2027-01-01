@@ -4163,13 +4163,13 @@ func TestRedisBuffer_MultiInstanceConcurrentReconcile_RT05i(t *testing.T) {
 		_ = json.Unmarshal([]byte(rawM), &m)
 		_ = b1.client.HSet(ctx, b1.keys.bytes, "stream", "999999").Err()
 
-		// Simulate b1 acquiring sweep lease (250ms TTL) and dying abruptly (SIGKILL — no chunks, no abort).
+		// Simulate b1 acquiring sweep lease (250ms TTL) and abandoning/stalling it (no chunks, no abort).
 		startRes, err := reconcileBytesScript.Run(ctx, b1.client,
 			[]string{b1.keys.meta, b1.keys.bytes},
 			"start", b1.consumerName, int64(250),
 		).Int64Slice()
 		if err != nil || len(startRes) < 2 || startRes[0] != 1 {
-			t.Fatalf("simulated crashed owner start: res=%v err=%v", startRes, err)
+			t.Fatalf("simulated stalled owner start: res=%v err=%v", startRes, err)
 		}
 		deadGen := startRes[1]
 
@@ -4202,6 +4202,541 @@ func TestRedisBuffer_MultiInstanceConcurrentReconcile_RT05i(t *testing.T) {
 		}
 		if gotB := getRedisBucketBytes(t, b2, "stream"); gotB != m.PayloadBytes {
 			t.Fatalf("zombie altered stream bytes: got=%d want=%d", gotB, m.PayloadBytes)
+		}
+	})
+}
+
+// TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j verifies Gate 1 Rev 6's failure-safe
+// two-phase deletion barrier (barrier_del_begin -> delete -> barrier_del_commit) across all
+// three terminal deletion scripts (ackStreamScript, cancelScheduledScript, purgeDLQScript)
+// and two independent RedisBuffer instances:
+//  1. Real mid-script Redis Lua aborts right at barrier_del_commit AFTER payload, queue ref,
+//     and metadata have already been deleted (no rollback in Redis) leave recon_del_dirty > 0
+//     so the active sweep refuses to commit (-1) and restarts cleanly.
+//  2. Valid-integer stale acc_<bucket> prefixes (simulating abort right before acc_<bucket> -b)
+//     are also rejected solely via recon_del_dirty > 0, never committing overstated totals.
+//  3. Pre-payload and pre-meta failures (the opposite side of the transition) never understate
+//     or overstate totals after recovery and repeated reconciliation across both instances.
+func TestRedisBuffer_DeletionBarrierFailureRecovery_RT05j(t *testing.T) {
+	u := requireTestRedisURL(t)
+	ctx := context.Background()
+
+	readPayloadBytes := func(t *testing.T, b *RedisBuffer, id string) int64 {
+		t.Helper()
+		raw, err := b.client.HGet(ctx, b.keys.meta, id).Result()
+		if err != nil {
+			t.Fatalf("HGet meta %s: %v", id, err)
+		}
+		var m redisMessageMeta
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatalf("unmarshal meta %s: %v", id, err)
+		}
+		return m.PayloadBytes
+	}
+
+	assertRepeatedExact := func(t *testing.T, b1, b2 *RedisBuffer, bucket string, want int64) {
+		t.Helper()
+		if _, err := b1.Reconcile(ctx); err != nil {
+			t.Fatalf("b1.Reconcile: %v", err)
+		}
+		if got := getRedisBucketBytes(t, b1, bucket); got != want {
+			t.Fatalf("after b1.Reconcile bucket %s bytes=%d want=%d", bucket, got, want)
+		}
+		if dirty, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_del_dirty").Int64(); dirty != 0 {
+			t.Fatalf("expected recon_del_dirty=0 after recovery, got %d", dirty)
+		}
+		// Repeated reconciliations across BOTH independent instances must remain exact with 0 drift!
+		rep2, err := b2.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("b2.Reconcile: %v", err)
+		}
+		if rep2["bytes_reconciled"] != 0 {
+			t.Fatalf("expected zero drift on b2 repeat Reconcile, got %+v", rep2)
+		}
+		rep3, err := b1.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("b1 second Reconcile: %v", err)
+		}
+		if rep3["bytes_reconciled"] != 0 {
+			t.Fatalf("expected zero drift on b1 second Reconcile, got %+v", rep3)
+		}
+		if got := getRedisBucketBytes(t, b2, bucket); got != want {
+			t.Fatalf("after repeated Reconcile bucket %s bytes=%d want=%d", bucket, got, want)
+		}
+	}
+
+	// 1. Ack (ackStreamScript): real mid-script barrier failure + valid-integer stale acc_stream across 2 instances.
+	t.Run("ack_stream_barrier_failure_two_instances", func(t *testing.T) {
+		ns := uniqueTestNamespace(t, "rt05j_ack")
+		b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+		b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+
+		// Part A: Trigger REAL unmodified ackStreamScript abort right at barrier_del_commit (acc_stream -b)
+		// AFTER barrier_del_begin, HDEL payloads, XACK, XDEL, and HDEL meta have ALL executed!
+		mDel := sampleTestMsg("ack_fail_del", 420)
+		mKeep := sampleTestMsg("ack_fail_keep", 310)
+		if err := b1.Enqueue(ctx, mDel); err != nil {
+			t.Fatalf("Enqueue mDel: %v", err)
+		}
+		if err := b1.Enqueue(ctx, mKeep); err != nil {
+			t.Fatalf("Enqueue mKeep: %v", err)
+		}
+		bDel := readPayloadBytes(t, b1, mDel.ID)
+		bKeep := readPayloadBytes(t, b1, mKeep.ID)
+
+		gotDel, err := b2.Dequeue(ctx)
+		if err != nil || gotDel.ID != mDel.ID {
+			t.Fatalf("b2.Dequeue mDel: msg=%+v err=%v", gotDel, err)
+		}
+
+		// b1 starts active sweep and sweeps BOTH messages so rg == gen1 and acc_stream == bDel + bKeep.
+		startRes, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"start", b1.consumerName, int64(15000),
+		).Int64Slice()
+		if err != nil || len(startRes) < 2 || startRes[0] != 1 {
+			t.Fatalf("start sweep: res=%v err=%v", startRes, err)
+		}
+		gen1 := startRes[1]
+		if swept, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"chunk", gen1, b1.consumerName, mDel.ID, mKeep.ID,
+		).Int64(); err != nil || swept != 2 {
+			t.Fatalf("chunk gen1: swept=%d err=%v", swept, err)
+		}
+
+		// Inject a real Redis command fault on acc_stream so ackStreamScript executes Steps 1..5
+		// and aborts inside Lua at the exact barrier_del_commit HINCRBY acc_stream -b!
+		_ = b1.client.HSet(ctx, b1.keys.bytes, "acc_stream", "corrupt_non_int").Err()
+
+		ackErr := b2.Ack(ctx, gotDel.ReceiptID())
+		if ackErr == nil || !strings.Contains(ackErr.Error(), "not an integer") {
+			t.Fatalf("expected real mid-script Lua error at barrier_del_commit, got err=%v", ackErr)
+		}
+		// Prove preceding destructive mutations ALREADY committed without rollback AND recon_del_dirty == 1!
+		if ex, _ := b1.client.HExists(ctx, b1.keys.payloads, mDel.ID).Result(); ex {
+			t.Fatalf("expected payloads[%s] already deleted before barrier failure", mDel.ID)
+		}
+		if ex, _ := b1.client.HExists(ctx, b1.keys.meta, mDel.ID).Result(); ex {
+			t.Fatalf("expected meta[%s] already deleted before barrier failure", mDel.ID)
+		}
+		if dirty, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_del_dirty").Int64(); dirty != 1 {
+			t.Fatalf("expected recon_del_dirty=1 after mid-script barrier failure, got %d", dirty)
+		}
+
+		// Active sweep gen1 MUST refuse to finish (-1) and invalidate itself!
+		if fin, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"finish", gen1, b1.consumerName,
+		).Int64(); err != nil || fin != -1 {
+			t.Fatalf("expected tainted gen1 finish to return -1, got %d err=%v", fin, err)
+		}
+
+		// Recover and verify exact bytes across BOTH instances + repeated reconciliations!
+		assertRepeatedExact(t, b1, b2, "stream", bKeep)
+
+		// Part B: Valid-integer stale acc_stream (overstated by +bDel2) while b1 is live mid-sweep!
+		mDel2 := sampleTestMsg("ack_stale_del2", 500)
+		if err := b2.Enqueue(ctx, mDel2); err != nil {
+			t.Fatalf("Enqueue mDel2: %v", err)
+		}
+		bDel2 := readPayloadBytes(t, b2, mDel2.ID)
+		// Dequeue mKeep + mDel2 so we have mDel2's stream ID in PEL.
+		gotKeep, err := b1.Dequeue(ctx)
+		if err != nil || gotKeep.ID != mKeep.ID {
+			t.Fatalf("Dequeue mKeep: %+v err=%v", gotKeep, err)
+		}
+		gotDel2, err := b2.Dequeue(ctx)
+		if err != nil || gotDel2.ID != mDel2.ID {
+			t.Fatalf("Dequeue mDel2: %+v err=%v", gotDel2, err)
+		}
+
+		b1Mid := make(chan struct{})
+		releaseB1 := make(chan struct{})
+		var once sync.Once
+		b1ErrCh := make(chan error, 1)
+		// Custom 2-page scanFn ensures mDel2 is swept into valid-integer acc_stream in chunk #1 before pause!
+		go func() {
+			_, err := b1.reconcileBytesWithHooks(ctx, true,
+				func(ctx context.Context, cursor uint64, _ int64) ([]string, uint64, error) {
+					if cursor == 0 {
+						raw, rErr := b1.client.HGet(ctx, b1.keys.meta, mDel2.ID).Result()
+						if rErr != nil {
+							return nil, 1, nil
+						}
+						return []string{mDel2.ID, raw}, 1, nil
+					}
+					raw, rErr := b1.client.HGet(ctx, b1.keys.meta, mKeep.ID).Result()
+					if rErr != nil {
+						return nil, 0, nil
+					}
+					return []string{mKeep.ID, raw}, 0, nil
+				},
+				func(_ int, _ time.Duration) {
+					once.Do(func() {
+						close(b1Mid)
+						<-releaseB1
+					})
+				},
+			)
+			b1ErrCh <- err
+		}()
+
+		<-b1Mid
+		taintedGen, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_gen").Int64()
+		// Confirm acc_stream is a VALID integer currently containing bDel2!
+		if accVal, err := b1.client.HGet(ctx, b1.keys.bytes, "acc_stream").Int64(); err != nil || accVal != bDel2 {
+			close(releaseB1)
+			t.Fatalf("expected valid-integer acc_stream=%d mid-sweep, got %d err=%v", bDel2, accVal, err)
+		}
+		// Simulate abort right after HDEL meta, right BEFORE barrier_del_commit decrements valid-integer acc_stream!
+		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
+		_ = b2.client.HDel(ctx, b2.keys.payloads, mDel2.ID).Err()
+		_ = b2.client.XAck(ctx, b2.keys.stream, b2.group, gotDel2.AckToken).Err()
+		_ = b2.client.XDel(ctx, b2.keys.stream, gotDel2.AckToken).Err()
+		_ = b2.client.HDel(ctx, b2.keys.meta, mDel2.ID).Err()
+		// Note: bytes["stream"] is still bKeep+bDel2 and valid-integer acc_stream still holds +bDel2!
+
+		// Release b1: chunk #2 sees recon_del_dirty==1, refuses to commit overstated acc_stream,
+		// invalidates taintedGen, starts a clean sweep, and commits exact bKeep!
+		close(releaseB1)
+		if err := <-b1ErrCh; err != nil {
+			t.Fatalf("b1 sweep failed to recover from valid-integer stale acc_stream: %v", err)
+		}
+		if compGen, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_completed_gen").Int64(); compGen <= taintedGen {
+			t.Fatalf("expected taintedGen=%d to be invalidated (completedGen > %d), got %d", taintedGen, taintedGen, compGen)
+		}
+		if gotB := getRedisBucketBytes(t, b1, "stream"); gotB != bKeep {
+			t.Fatalf("expected exact stream bytes=%d (not overstated %d), got %d", bKeep, bKeep+bDel2, gotB)
+		}
+		assertRepeatedExact(t, b1, b2, "stream", bKeep)
+		_ = b1.Ack(ctx, gotKeep.ReceiptID())
+		_ = bDel
+	})
+
+	// 2. Scheduled cancellation (cancelScheduledScript): real mid-script barrier failure + valid-integer stale acc_scheduled.
+	t.Run("cancel_scheduled_barrier_failure_two_instances", func(t *testing.T) {
+		ns := uniqueTestNamespace(t, "rt05j_cancel")
+		b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+		b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+
+		// Part A: Real unmodified cancelScheduledScript abort right at barrier_del_commit!
+		sDel := sampleTestMsg("sched_cancel_del", 360)
+		sDel.SendAt = time.Now().UTC().Add(time.Hour)
+		sKeep := sampleTestMsg("sched_cancel_keep", 280)
+		sKeep.SendAt = time.Now().UTC().Add(time.Hour)
+		if err := b1.Enqueue(ctx, sDel); err != nil {
+			t.Fatalf("Enqueue sDel: %v", err)
+		}
+		if err := b1.Enqueue(ctx, sKeep); err != nil {
+			t.Fatalf("Enqueue sKeep: %v", err)
+		}
+		bKeep := readPayloadBytes(t, b1, sKeep.ID)
+
+		startRes, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"start", b1.consumerName, int64(15000),
+		).Int64Slice()
+		if err != nil || len(startRes) < 2 || startRes[0] != 1 {
+			t.Fatalf("start sweep: res=%v err=%v", startRes, err)
+		}
+		gen1 := startRes[1]
+		if swept, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"chunk", gen1, b1.consumerName, sDel.ID, sKeep.ID,
+		).Int64(); err != nil || swept != 2 {
+			t.Fatalf("chunk gen1: swept=%d err=%v", swept, err)
+		}
+
+		// Corrupt acc_scheduled so unmodified cancelScheduledScript deletes payload+delayed+meta then aborts at barrier_del_commit!
+		_ = b1.client.HSet(ctx, b1.keys.bytes, "acc_scheduled", "corrupt_non_int").Err()
+
+		cancelErr := b2.Ack(ctx, sDel.ID)
+		if cancelErr == nil || !strings.Contains(cancelErr.Error(), "not an integer") {
+			t.Fatalf("expected real mid-script Lua error on cancelScheduledScript barrier_del_commit, got err=%v", cancelErr)
+		}
+		if ex, _ := b1.client.HExists(ctx, b1.keys.payloads, sDel.ID).Result(); ex {
+			t.Fatalf("expected payloads[%s] already deleted", sDel.ID)
+		}
+		if _, zErr := b1.client.ZScore(ctx, b1.keys.delayed, sDel.ID).Result(); !errors.Is(zErr, redis.Nil) {
+			t.Fatalf("expected delayed[%s] already removed, zErr=%v", sDel.ID, zErr)
+		}
+		if ex, _ := b1.client.HExists(ctx, b1.keys.meta, sDel.ID).Result(); ex {
+			t.Fatalf("expected meta[%s] already deleted", sDel.ID)
+		}
+		if dirty, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_del_dirty").Int64(); dirty != 1 {
+			t.Fatalf("expected recon_del_dirty=1, got %d", dirty)
+		}
+		if fin, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"finish", gen1, b1.consumerName,
+		).Int64(); err != nil || fin != -1 {
+			t.Fatalf("expected tainted gen1 finish to return -1, got %d err=%v", fin, err)
+		}
+		assertRepeatedExact(t, b1, b2, "scheduled", bKeep)
+
+		// Part B: Valid-integer stale acc_scheduled prefix (after HDEL meta, before acc_scheduled -b).
+		sDel2 := sampleTestMsg("sched_cancel_del2", 440)
+		sDel2.SendAt = time.Now().UTC().Add(time.Hour)
+		if err := b2.Enqueue(ctx, sDel2); err != nil {
+			t.Fatalf("Enqueue sDel2: %v", err)
+		}
+		startRes2, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"start", b1.consumerName, int64(15000),
+		).Int64Slice()
+		if err != nil || len(startRes2) < 2 || startRes2[0] != 1 {
+			t.Fatalf("start sweep 2: res=%v err=%v", startRes2, err)
+		}
+		gen2 := startRes2[1]
+		if swept, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"chunk", gen2, b1.consumerName, sKeep.ID, sDel2.ID,
+		).Int64(); err != nil || swept != 2 {
+			t.Fatalf("chunk gen2: swept=%d err=%v", swept, err)
+		}
+		// Simulate abort right before acc_scheduled -b (acc_scheduled remains a valid overstated integer!).
+		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
+		_ = b2.client.HDel(ctx, b2.keys.payloads, sDel2.ID).Err()
+		_ = b2.client.ZRem(ctx, b2.keys.delayed, sDel2.ID).Err()
+		_ = b2.client.HDel(ctx, b2.keys.meta, sDel2.ID).Err()
+
+		if fin2, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"finish", gen2, b1.consumerName,
+		).Int64(); err != nil || fin2 != -1 {
+			t.Fatalf("expected valid-integer stale gen2 finish to return -1, got %d err=%v", fin2, err)
+		}
+		// b2 recovers cleanly and neither sDel nor sDel2 is ever resurrected!
+		assertRepeatedExact(t, b2, b1, "scheduled", bKeep)
+		if _, zErr := b1.client.ZScore(ctx, b1.keys.delayed, sDel2.ID).Result(); !errors.Is(zErr, redis.Nil) {
+			t.Fatalf("cancelled message %s was resurrected!", sDel2.ID)
+		}
+	})
+
+	// 3. DLQ purge (purgeDLQScript): real mid-script barrier failure + valid-integer stale acc_dlq across 2 instances.
+	t.Run("purge_dlq_barrier_failure_two_instances", func(t *testing.T) {
+		ns := uniqueTestNamespace(t, "rt05j_purge")
+		b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+		b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+
+		sendToDLQ := func(id string, size int) (DLQEntry, int64) {
+			if err := b1.Enqueue(ctx, sampleTestMsg(id, size)); err != nil {
+				t.Fatalf("Enqueue %s: %v", id, err)
+			}
+			pb := readPayloadBytes(t, b1, id)
+			m, err := b1.Dequeue(ctx)
+			if err != nil || m.ID != id {
+				t.Fatalf("Dequeue %s: msg=%+v err=%v", id, m, err)
+			}
+			if err := b1.Nack(ctx, m.ReceiptID(), MarkPermanent(errors.New("550 perm"))); !IsPermanent(err) {
+				t.Fatalf("Nack perm %s: %v", id, err)
+			}
+			entries, err := b1.ListDLQ(ctx, 20)
+			if err != nil {
+				t.Fatalf("ListDLQ: %v", err)
+			}
+			for _, e := range entries {
+				if e.MessageID == id {
+					return e, pb
+				}
+			}
+			t.Fatalf("DLQ entry not found for %s", id)
+			return DLQEntry{}, 0
+		}
+
+		// Part A: Real unmodified purgeDLQScript abort right at barrier_del_commit!
+		dDel, _ := sendToDLQ("dlq_purge_del", 380)
+		dKeep, bKeep := sendToDLQ("dlq_purge_keep", 290)
+
+		startRes, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"start", b1.consumerName, int64(15000),
+		).Int64Slice()
+		if err != nil || len(startRes) < 2 || startRes[0] != 1 {
+			t.Fatalf("start sweep: res=%v err=%v", startRes, err)
+		}
+		gen1 := startRes[1]
+		if swept, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"chunk", gen1, b1.consumerName, dDel.MessageID, dKeep.MessageID,
+		).Int64(); err != nil || swept != 2 {
+			t.Fatalf("chunk gen1: swept=%d err=%v", swept, err)
+		}
+
+		// Inject real Redis command fault right at acc_dlq!
+		_ = b1.client.HSet(ctx, b1.keys.bytes, "acc_dlq", "corrupt_non_int").Err()
+
+		purgeErr := b2.PurgeDLQEntry(ctx, dDel.DLQStreamID)
+		if purgeErr == nil || !strings.Contains(purgeErr.Error(), "not an integer") {
+			t.Fatalf("expected real mid-script Lua error on purgeDLQScript barrier_del_commit, got err=%v", purgeErr)
+		}
+		if ex, _ := b1.client.HExists(ctx, b1.keys.payloads, dDel.MessageID).Result(); ex {
+			t.Fatalf("expected payloads[%s] already deleted", dDel.MessageID)
+		}
+		if ex, _ := b1.client.HExists(ctx, b1.keys.meta, dDel.MessageID).Result(); ex {
+			t.Fatalf("expected meta[%s] already deleted", dDel.MessageID)
+		}
+		if dirty, _ := b1.client.HGet(ctx, b1.keys.bytes, "recon_del_dirty").Int64(); dirty != 1 {
+			t.Fatalf("expected recon_del_dirty=1, got %d", dirty)
+		}
+		if fin, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"finish", gen1, b1.consumerName,
+		).Int64(); err != nil || fin != -1 {
+			t.Fatalf("expected tainted gen1 finish to return -1, got %d err=%v", fin, err)
+		}
+		assertRepeatedExact(t, b1, b2, "dlq", bKeep)
+
+		// Part B: Valid-integer stale acc_dlq prefix (after HDEL meta, before acc_dlq -b) across 2 instances.
+		dDel2, _ := sendToDLQ("dlq_purge_del2", 460)
+		startRes2, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"start", b1.consumerName, int64(15000),
+		).Int64Slice()
+		if err != nil || len(startRes2) < 2 || startRes2[0] != 1 {
+			t.Fatalf("start sweep 2: res=%v err=%v", startRes2, err)
+		}
+		gen2 := startRes2[1]
+		if swept, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"chunk", gen2, b1.consumerName, dKeep.MessageID, dDel2.MessageID,
+		).Int64(); err != nil || swept != 2 {
+			t.Fatalf("chunk gen2: swept=%d err=%v", swept, err)
+		}
+		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
+		_ = b2.client.HDel(ctx, b2.keys.payloads, dDel2.MessageID).Err()
+		_ = b2.client.XDel(ctx, b2.keys.dlq, dDel2.DLQStreamID).Err()
+		_ = b2.client.HDel(ctx, b2.keys.meta, dDel2.MessageID).Err()
+
+		// b2 starting a fresh reconciliation sees dirty==1 on gen2 and takes over immediately!
+		assertRepeatedExact(t, b2, b1, "dlq", bKeep)
+		// Stale owner b1 is fenced out on finish(gen2) (-1) and cannot overwrite exact bytes!
+		if fin2, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"finish", gen2, b1.consumerName,
+		).Int64(); err != nil || fin2 != -1 {
+			t.Fatalf("expected stale tainted gen2 finish to return -1, got %d err=%v", fin2, err)
+		}
+		if got := getRedisBucketBytes(t, b1, "dlq"); got != bKeep {
+			t.Fatalf("stale owner altered dlq bytes: got=%d want=%d", got, bKeep)
+		}
+	})
+
+	// 4. Opposite sides of the deletion transition (abort after recon_del_dirty+1 BEFORE HDEL payloads,
+	//    and abort AFTER HDEL payloads + queue removal BEFORE HDEL meta) across two instances.
+	t.Run("pre_payload_and_pre_meta_deletion_aborts_never_understate_or_overstate", func(t *testing.T) {
+		ns := uniqueTestNamespace(t, "rt05j_bothsides")
+		b1 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+		b2 := newTestRedisBuffer(t, u, ns, RedisBufferOptions{
+			ClaimMinIdle:    5 * time.Second,
+			PromoteInterval: 10 * time.Minute,
+		})
+
+		// Case 4A: Abort right after barrier_del_begin (recon_del_dirty=1), BEFORE HDEL payloads!
+		// Message is STILL ALIVE -> active sweep MUST invalidate and clean sweep MUST count it (never understated)!
+		mAlive := sampleTestMsg("alive_pre_hdel", 330)
+		if err := b1.Enqueue(ctx, mAlive); err != nil {
+			t.Fatalf("Enqueue mAlive: %v", err)
+		}
+		bAlive := readPayloadBytes(t, b1, mAlive.ID)
+
+		startRes, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"start", b1.consumerName, int64(15000),
+		).Int64Slice()
+		if err != nil || len(startRes) < 2 || startRes[0] != 1 {
+			t.Fatalf("start sweep 4A: res=%v err=%v", startRes, err)
+		}
+		gen4A := startRes[1]
+		if swept, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"chunk", gen4A, b1.consumerName, mAlive.ID,
+		).Int64(); err != nil || swept != 1 {
+			t.Fatalf("chunk 4A: swept=%d err=%v", swept, err)
+		}
+		// Simulate failure right after barrier_del_begin (recon_del_dirty=1), before any deletion executed.
+		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
+
+		if fin, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"finish", gen4A, b1.consumerName,
+		).Int64(); err != nil || fin != -1 {
+			t.Fatalf("expected gen4A finish to return -1 on dirty=1, got %d err=%v", fin, err)
+		}
+		assertRepeatedExact(t, b2, b1, "stream", bAlive)
+		// Prove mAlive is still intact and deliverable!
+		gotAlive, err := b2.Dequeue(ctx)
+		if err != nil || gotAlive.ID != mAlive.ID || len(gotAlive.Text) != 330 {
+			t.Fatalf("expected mAlive deliverable, got %+v err=%v", gotAlive, err)
+		}
+		if err := b2.Ack(ctx, gotAlive.ReceiptID()); err != nil {
+			t.Fatalf("Ack mAlive: %v", err)
+		}
+
+		// Case 4B: Abort AFTER barrier_del_begin + HDEL payloads + ZREM delayed, BEFORE HDEL meta!
+		// Orphan metadata tombstone remains -> gen4B refuses to commit, Reconcile cleans tombstone and commits exact bKeep!
+		sKeep := sampleTestMsg("sched_4b_keep", 250)
+		sKeep.SendAt = time.Now().UTC().Add(time.Hour)
+		sHalf := sampleTestMsg("sched_4b_half", 410)
+		sHalf.SendAt = time.Now().UTC().Add(time.Hour)
+		if err := b1.Enqueue(ctx, sKeep); err != nil {
+			t.Fatalf("Enqueue sKeep: %v", err)
+		}
+		if err := b1.Enqueue(ctx, sHalf); err != nil {
+			t.Fatalf("Enqueue sHalf: %v", err)
+		}
+		bKeep := readPayloadBytes(t, b1, sKeep.ID)
+
+		startResB, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"start", b1.consumerName, int64(15000),
+		).Int64Slice()
+		if err != nil || len(startResB) < 2 || startResB[0] != 1 {
+			t.Fatalf("start sweep 4B: res=%v err=%v", startResB, err)
+		}
+		gen4B := startResB[1]
+		if swept, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"chunk", gen4B, b1.consumerName, sKeep.ID, sHalf.ID,
+		).Int64(); err != nil || swept != 2 {
+			t.Fatalf("chunk 4B: swept=%d err=%v", swept, err)
+		}
+		// Simulate abort after recon_del_dirty=1, HDEL payloads, ZREM delayed, BEFORE HDEL meta!
+		_ = b2.client.HIncrBy(ctx, b2.keys.bytes, "recon_del_dirty", 1).Err()
+		_ = b2.client.HDel(ctx, b2.keys.payloads, sHalf.ID).Err()
+		_ = b2.client.ZRem(ctx, b2.keys.delayed, sHalf.ID).Err()
+
+		if finB, err := reconcileBytesScript.Run(ctx, b1.client,
+			[]string{b1.keys.meta, b1.keys.bytes},
+			"finish", gen4B, b1.consumerName,
+		).Int64(); err != nil || finB != -1 {
+			t.Fatalf("expected gen4B finish to return -1 on dirty=1, got %d err=%v", finB, err)
+		}
+		assertRepeatedExact(t, b2, b1, "scheduled", bKeep)
+		if ex, _ := b1.client.HExists(ctx, b1.keys.meta, sHalf.ID).Result(); ex {
+			t.Fatalf("expected orphan meta tombstone %s to be deleted by Reconcile", sHalf.ID)
 		}
 	})
 }
