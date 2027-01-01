@@ -5369,13 +5369,16 @@ func TestParseNonNegCoordinationField_StrictValidation(t *testing.T) {
 		}
 	}
 
-	// Verify reconGenInt accepts legacy JSON numbers and lossless decimal strings up to 2^53 - 1,
-	// and rejects >= 2^53 or malformed values.
+	// Verify reconGenInt accepts ONLY canonical decimal strings and canonical legacy integer
+	// tokens in [0, 2^53 - 1] (plus null), and rejects decimal/exponent/out-of-range/escaped forms
+	// identically to Lua's parse_meta_rg_strict.
 	for _, tc := range []struct {
 		jsonIn string
 		want   reconGenInt
 	}{
 		{`{"rg":0}`, 0},
+		{`{"rg":2}`, 2},
+		{`{"rg":"2"}`, 2},
 		{`{"rg":42}`, 42},
 		{`{"rg":"9007199254740991"}`, reconGenInt(maxSafeCoordInt)},
 		{`{"rg":9007199254740991}`, reconGenInt(maxSafeCoordInt)},
@@ -5390,11 +5393,26 @@ func TestParseNonNegCoordinationField_StrictValidation(t *testing.T) {
 		}
 	}
 	for _, badJSON := range []string{
+		`{"rg":2.0}`,
+		`{"rg":2e0}`,
+		`{"rg":2E+0}`,
+		`{"rg":2.5}`,
+		`{"rg":9.007199254740991e15}`,
+		`{"rg":9.007199254740992e15}`,
+		`{"rg":9007199254740990.5}`,
+		`{"rg":9007199254740991.0}`,
 		`{"rg":"9007199254740992"}`,
 		`{"rg":9007199254740992}`,
 		`{"rg":"9007199254740993"}`,
+		`{"rg":9007199254740993}`,
 		`{"rg":"-1"}`,
+		`{"rg":-1}`,
 		`{"rg":"invalid"}`,
+		`{"rg":""}`,
+		`{"rg":"\u0032"}`,
+		`{"rg":true}`,
+		`{"\u0072g":2.0}`,
+		`{"rg":2.0,"rg":2}`,
 	} {
 		var m redisMessageMeta
 		if err := json.Unmarshal([]byte(badJSON), &m); err == nil {
@@ -6114,6 +6132,15 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			setMetaRawRG(t, b, mNull.ID, `null`, true)
 			setMetaRawRG(t, b, mStr.ID, `"2"`, true)
 			setMetaRawRG(t, b, mLegacy.ID, `2`, true)
+			// Inject a crafted last_error containing fake non-canonical "rg": 2.0 / "rg": 2e0 substrings
+			// into mLegacy to prove Lua's raw top-level JSON scanner ignores string values cleanly!
+			rawLegacy, _ := b.client.HGet(ctx, b.keys.meta, mLegacy.ID).Result()
+			var legacyMap map[string]json.RawMessage
+			_ = json.Unmarshal([]byte(rawLegacy), &legacyMap)
+			craftedErrJSON, _ := json.Marshal(`550 fake "rg": 2.0 and "rg": 2e0 inside last_error`)
+			legacyMap["last_error"] = craftedErrJSON
+			rawLegacyUpdated, _ := json.Marshal(legacyMap)
+			_ = b.client.HSet(ctx, b.keys.meta, mLegacy.ID, string(rawLegacyUpdated)).Err()
 			_ = b.client.HSet(ctx, b.keys.bytes, "stream", "99999", "recon_gen", "4").Err()
 
 			if _, err := b.Reconcile(ctx); err != nil {
@@ -6191,24 +6218,40 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			}
 		})
 
-		// 7B. Invalid, out-of-range (>= 2^53), negative, malformed, or future meta.rg MUST NEVER
-		//     silently skip a live message during a byte sweep (fails closed in Reconcile, reconcileBytes,
-		//     and startup NewRedisBufferWithOptions without overwriting aggregate bytes).
+		// 7B. Invalid, non-canonical numeric (2.0, 2e0, 2E+0, exponent near 2^53), out-of-range (>= 2^53),
+		//     negative, malformed, escaped, duplicate, or future meta.rg MUST NEVER silently skip a live
+		//     message during a byte sweep — and Go & Lua MUST agree identically on rejection.
 		invalidRGCases := []struct {
-			name  string
-			rawRG string
+			name           string
+			rawRG          string
+			customInject   func(curRaw string) string // optional raw JSON override for key-escape/duplicate tests
+			expectGoReject bool
 		}{
-			{"str_2pow53", `"9007199254740992"`},
-			{"num_2pow53", `9007199254740992`},
-			{"str_2pow53_plus_1", `"9007199254740993"`},
-			{"num_2pow53_plus_1", `9007199254740993`},
-			{"str_invalid", `"invalid"`},
-			{"str_negative_1", `"-1"`},
-			{"num_negative_1", `-1`},
-			{"str_empty", `""`},
-			{"num_float", `1.5`},
-			{"bool_true", `true`},
-			{"future_gen_gt_active", `"9007199254740991"`},
+			{"num_2_point_0", `2.0`, nil, true},
+			{"num_2e0", `2e0`, nil, true},
+			{"num_2E_plus_0", `2E+0`, nil, true},
+			{"num_exp_near_safe_max", `9.007199254740991e15`, nil, true},
+			{"num_exp_2pow53", `9.007199254740992e15`, nil, true},
+			{"num_float_rounds_to_safe_int", `9007199254740990.5`, nil, true},
+			{"num_safe_max_point_0", `9007199254740991.0`, nil, true},
+			{"str_unicode_escape", `"\u0032"`, nil, true},
+			{"escaped_key_2_point_0", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"\u0072g":2.0}`
+			}, true},
+			{"duplicate_key_noncanonical_then_canonical", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"rg":2.0,"rg":2}`
+			}, true},
+			{"str_2pow53", `"9007199254740992"`, nil, true},
+			{"num_2pow53", `9007199254740992`, nil, true},
+			{"str_2pow53_plus_1", `"9007199254740993"`, nil, true},
+			{"num_2pow53_plus_1", `9007199254740993`, nil, true},
+			{"str_invalid", `"invalid"`, nil, true},
+			{"str_negative_1", `"-1"`, nil, true},
+			{"num_negative_1", `-1`, nil, true},
+			{"str_empty", `""`, nil, true},
+			{"num_float", `1.5`, nil, true},
+			{"bool_true", `true`, nil, true},
+			{"future_gen_gt_active", `"9007199254740991"`, nil, false},
 		}
 
 		for _, tc := range invalidRGCases {
@@ -6237,17 +6280,37 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 					*pair.dst = mm.PayloadBytes
 				}
 
-				setMetaRawRG(t, b, mBad.ID, tc.rawRG, true)
+				if tc.customInject != nil {
+					curRaw, err := b.client.HGet(ctx, b.keys.meta, mBad.ID).Result()
+					if err != nil {
+						t.Fatalf("HGet curRaw: %v", err)
+					}
+					if err := b.client.HSet(ctx, b.keys.meta, mBad.ID, tc.customInject(curRaw)).Err(); err != nil {
+						t.Fatalf("HSet customInject: %v", err)
+					}
+				} else {
+					setMetaRawRG(t, b, mBad.ID, tc.rawRG, true)
+				}
 				badMetaSnapshot, _ := b.client.HGet(ctx, b.keys.meta, mBad.ID).Result()
 				_ = b.client.HSet(ctx, b.keys.bytes, "stream", "77777").Err()
 
+				// 0. Assert Go/Lua contract parity: Go json.Unmarshal MUST agree on syntax/representation rejection!
+				var goCheck redisMessageMeta
+				goErr := json.Unmarshal([]byte(badMetaSnapshot), &goCheck)
+				if tc.expectGoReject && goErr == nil {
+					t.Fatalf("Go json.Unmarshal accepted non-canonical/invalid meta %s (rg=%d) that Lua rejects!", badMetaSnapshot, goCheck.ReconGen)
+				}
+				if !tc.expectGoReject && goErr != nil {
+					t.Fatalf("Go json.Unmarshal unexpectedly rejected syntactically valid meta %s: %v", badMetaSnapshot, goErr)
+				}
+
 				// 1. Direct Reconcile() MUST fail closed (never silently skipping mBad or committing bHealthy only!).
 				if _, err := b.Reconcile(ctx); err == nil || !strings.Contains(err.Error(), "corrupt metadata field rg") {
-					t.Fatalf("Reconcile() must fail closed on rg=%s, got err=%v", tc.rawRG, err)
+					t.Fatalf("Reconcile() must fail closed on case=%s (%s), got err=%v", tc.name, badMetaSnapshot, err)
 				}
 				if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 77777 {
-					t.Fatalf("Reconcile() overwrote stream bytes despite corrupt rg=%s: got=%d (understated=%d) want=77777",
-						tc.rawRG, gotB, bHealthy)
+					t.Fatalf("Reconcile() overwrote stream bytes despite corrupt case=%s: got=%d (understated=%d) want=77777",
+						tc.name, gotB, bHealthy)
 				}
 				if inProg, _ := b.client.HGet(ctx, b.keys.bytes, "recon_in_progress").Result(); inProg != "0" {
 					t.Fatalf("expected failed chunk sweep to abort cleanly (recon_in_progress=0), got %q", inProg)
@@ -6258,10 +6321,10 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 
 				// 2. Direct reconcileBytes() MUST also fail closed and leave healthy peer untagged in the aborted chunk.
 				if _, err := b.reconcileBytes(ctx, true); err == nil || !strings.Contains(err.Error(), "corrupt metadata field rg") {
-					t.Fatalf("reconcileBytes() must fail closed on rg=%s, got err=%v", tc.rawRG, err)
+					t.Fatalf("reconcileBytes() must fail closed on case=%s, got err=%v", tc.name, err)
 				}
 				if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 77777 {
-					t.Fatalf("reconcileBytes() committed bytes despite corrupt rg=%s: got=%d want=77777", tc.rawRG, gotB)
+					t.Fatalf("reconcileBytes() committed bytes despite corrupt case=%s: got=%d want=77777", tc.name, gotB)
 				}
 
 				// 3. Startup NewRedisBufferWithOptions MUST fail closed on corrupt meta.rg!
@@ -6270,15 +6333,25 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 					PromoteInterval: 10 * time.Minute,
 				}); err == nil {
 					_ = badInst.Close()
-					t.Fatalf("expected startup NewRedisBufferWithOptions to fail closed on meta.rg=%s", tc.rawRG)
+					t.Fatalf("expected startup NewRedisBufferWithOptions to fail closed on case=%s", tc.name)
 				} else if !strings.Contains(err.Error(), "corrupt metadata field rg") {
 					t.Fatalf("expected corrupt metadata field rg on startup, got %v", err)
 				}
 
 				// 4. Operator strips corrupt rg -> Reconcile() succeeds and commits EXACT bHealthy + bBad!
-				setMetaRawRG(t, b, mBad.ID, "", false)
+				if tc.customInject != nil {
+					cleanMeta := redisMessageMeta{
+						PayloadBytes: bBad,
+						Bucket:       "stream",
+						CreatedAtMs:  time.Now().UTC().UnixMilli(),
+					}
+					rawClean, _ := json.Marshal(&cleanMeta)
+					_ = b.client.HSet(ctx, b.keys.meta, mBad.ID, string(rawClean)).Err()
+				} else {
+					setMetaRawRG(t, b, mBad.ID, "", false)
+				}
 				if _, err := b.Reconcile(ctx); err != nil {
-					t.Fatalf("Reconcile after repairing rg=%s failed: %v", tc.rawRG, err)
+					t.Fatalf("Reconcile after repairing case=%s failed: %v", tc.name, err)
 				}
 				if gotB := getRedisBucketBytes(t, b, "stream"); gotB != bHealthy+bBad {
 					t.Fatalf("expected exact total bytes=%d after operator repair, got %d", bHealthy+bBad, gotB)
@@ -6286,13 +6359,17 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			})
 		}
 
-		// 7C. Invalid/out-of-range/future meta.rg across barrier_del_begin/commit and barrier_move_gen
+		// 7C. Invalid/non-canonical/out-of-range/future meta.rg across barrier_del_begin/commit and barrier_move_gen
 		//     (Ack, CancelScheduled, PurgeDLQ, Nack-retry, Nack-DLQ, ReplayDLQ, and batched promoteDue)
 		//     MUST fail closed BEFORE mutating payloads, queues, metadata, or recon_del_dirty!
 		barrierRGCases := []struct {
 			name  string
 			rawRG string
 		}{
+			{"num_2_point_0", `2.0`},
+			{"num_2e0", `2e0`},
+			{"num_2E_plus_0", `2E+0`},
+			{"num_exp_near_safe_max", `9.007199254740991e15`},
 			{"str_2pow53", `"9007199254740992"`},
 			{"num_2pow53_plus_1", `9007199254740993`},
 			{"str_invalid", `"invalid"`},

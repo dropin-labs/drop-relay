@@ -113,8 +113,13 @@ type redisContentPayload struct {
 // distinctness. Both Go and Lua enforce this identical upper bound on coordination fields.
 const maxSafeCoordInt int64 = (1 << 53) - 1
 
-// reconGenInt unmarshals either a JSON number or a decimal JSON string (written by Lua's
-// format_coord_int so generation tags up to 2^53-1 survive lua-cjson's 14-digit number limit).
+// reconGenInt unmarshals per-message metadata generation tags under the same canonical contract
+// enforced in Lua's parse_meta_rg_strict:
+//   - absent or JSON null                -> 0 (untagged)
+//   - canonical decimal JSON string      -> exact unsigned base-10 digits in [0, 2^53 - 1]
+//   - canonical legacy JSON integer      -> exact unsigned base-10 digits in [0, 2^53 - 1]
+// Non-canonical numeric tokens with decimal points or exponents (e.g. 2.0, 2e0, 2E+0,
+// 9.007199254740991e15, 9007199254740990.5) are rejected identically in both Go and Lua.
 type reconGenInt int64
 
 func (r *reconGenInt) UnmarshalJSON(data []byte) error {
@@ -410,35 +415,174 @@ local function barrier_add_gen(bytes_key, m, bucket, delta, active_gen)
 	end
 end
 
--- Strictly parses per-message metadata generation tag m['rg'] in [0, 2^53 - 1].
--- Accepts:
---   * nil / cjson.null              -> untagged entry (returns 0, nil)
---   * valid base-10 decimal string  -> strictly ^%d+$ and <= 9007199254740991
---   * valid legacy JSON number      -> exact non-negative integer <= 9007199254740991
+-- RFC 8259 raw top-level JSON scanner helpers used to inspect exact raw "rg" tokens before float64
+-- conversion, enforcing identical canonical decimal-integer token rules in Go and Lua (rejecting
+-- non-canonical decimal/exponent tokens such as 2.0, 2e0, 2E+0, 9.007199254740991e15, or 9007199254740990.5).
+local function skip_json_ws(s, i, n)
+	while i <= n do
+		local b = string.byte(s, i)
+		if b == 32 or b == 9 or b == 10 or b == 13 then
+			i = i + 1
+		else
+			break
+		end
+	end
+	return i
+end
+
+local function scan_json_string(s, i, n)
+	if i > n or string.byte(s, i) ~= 34 then
+		return nil, nil
+	end
+	local start = i
+	i = i + 1
+	while i <= n do
+		local b = string.byte(s, i)
+		if b == 92 then
+			i = i + 2
+		elseif b == 34 then
+			return i + 1, string.sub(s, start, i)
+		else
+			i = i + 1
+		end
+	end
+	return nil, nil
+end
+
+local function scan_json_value(s, i, n)
+	if i > n then
+		return nil, nil
+	end
+	local start = i
+	local b = string.byte(s, i)
+	if b == 34 then
+		return scan_json_string(s, i, n)
+	elseif b == 123 or b == 91 then
+		local depth = 1
+		i = i + 1
+		while i <= n and depth > 0 do
+			local c = string.byte(s, i)
+			if c == 34 then
+				local nxt = scan_json_string(s, i, n)
+				if not nxt then return nil, nil end
+				i = nxt
+			elseif c == 123 or c == 91 then
+				depth = depth + 1
+				i = i + 1
+			elseif c == 125 or c == 93 then
+				depth = depth - 1
+				i = i + 1
+			else
+				i = i + 1
+			end
+		end
+		if depth ~= 0 then
+			return nil, nil
+		end
+		return i, string.sub(s, start, i - 1)
+	else
+		while i <= n do
+			local c = string.byte(s, i)
+			if c == 32 or c == 9 or c == 10 or c == 13 or c == 44 or c == 125 or c == 93 then
+				break
+			end
+			i = i + 1
+		end
+		return i, string.sub(s, start, i - 1)
+	end
+end
+
+local function scan_top_level_rg_tokens(s)
+	if type(s) ~= 'string' then
+		return nil, false
+	end
+	local n = #s
+	local i = skip_json_ws(s, 1, n)
+	if i > n or string.byte(s, i) ~= 123 then
+		return nil, false
+	end
+	i = skip_json_ws(s, i + 1, n)
+	local tokens = {}
+	if i <= n and string.byte(s, i) == 125 then
+		return tokens, true
+	end
+	while i <= n do
+		local nextI, keyRaw = scan_json_string(s, i, n)
+		if not nextI then
+			return nil, false
+		end
+		i = skip_json_ws(s, nextI, n)
+		if i > n or string.byte(s, i) ~= 58 then
+			return nil, false
+		end
+		i = skip_json_ws(s, i + 1, n)
+		local valNext, valRaw = scan_json_value(s, i, n)
+		if not valNext then
+			return nil, false
+		end
+		local isRG = (keyRaw == '"rg"')
+		if not isRG and string.find(keyRaw, '\\', 1, true) then
+			local okKey, decKey = pcall(cjson.decode, keyRaw)
+			if okKey and decKey == 'rg' then
+				isRG = true
+			end
+		end
+		if isRG then
+			tokens[#tokens + 1] = valRaw
+		end
+		i = skip_json_ws(s, valNext, n)
+		if i > n then
+			return nil, false
+		end
+		local sep = string.byte(s, i)
+		if sep == 44 then
+			i = skip_json_ws(s, i + 1, n)
+		elseif sep == 125 then
+			return tokens, true
+		else
+			return nil, false
+		end
+	end
+	return nil, false
+end
+
+-- Strictly parses per-message metadata generation tag m['rg'] under one canonical contract shared
+-- identically between Go (reconGenInt.UnmarshalJSON) and Lua:
+--   * absent or JSON null                  -> untagged entry (returns 0, nil)
+--   * canonical decimal string "^\"%d+\"$" -> exact unsigned base-10 integer in [0, 2^53 - 1]
+--   * canonical legacy number "^%d+$"      -> exact unsigned base-10 integer token in [0, 2^53 - 1]
+-- Non-canonical numeric tokens with decimal points or exponents (e.g. 2.0, 2e0, 2E+0,
+-- 9.007199254740991e15, 9007199254740990.5), negatives, floats, escapes, >= 2^53, or non-scalar
+-- types fail closed identically in Go and Lua.
 -- When max_gen > 0 (an active sweep generation), also rejects rg > max_gen so a corrupt future
 -- generation tag can never silently skip a live message during a byte sweep or distort accumulators.
-local function parse_meta_rg_strict(m, msg_id, max_gen)
+local function parse_meta_rg_strict(m, raw_json, msg_id, max_gen)
 	local raw = m['rg']
-	if raw == nil or raw == cjson.null then
+	if raw == nil then
 		return 0, nil
 	end
-	local v = nil
-	local t = type(raw)
-	if t == 'string' then
-		if not string.match(raw, '^%d+$') or not is_within_safe_int_decimal(raw) then
-			return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': ' .. tostring(raw))
-		end
-		v = tonumber(raw)
-	elseif t == 'number' then
-		if raw ~= raw or raw < 0 or raw > MAX_SAFE_COORD_INT or math.floor(raw) ~= raw then
-			return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': ' .. tostring(raw))
-		end
-		v = raw
-	else
-		return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': unexpected type ' .. t)
+	local tokens, okScan = scan_top_level_rg_tokens(raw_json)
+	if not okScan or #tokens == 0 then
+		return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': unable to inspect raw token')
 	end
-	if v == nil or v ~= v or v < 0 or v > MAX_SAFE_COORD_INT or math.floor(v) ~= v then
-		return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': ' .. tostring(raw))
+	local v = 0
+	for _, tok in ipairs(tokens) do
+		if tok == 'null' then
+			v = 0
+		else
+			local digits = string.match(tok, '^"(%d+)"$')
+			if not digits then
+				digits = string.match(tok, '^(%d+)$')
+			end
+			if not digits or not is_within_safe_int_decimal(digits) then
+				return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': non-canonical token ' .. tostring(tok))
+			end
+			local parsed = tonumber(digits)
+			if parsed == nil or parsed ~= parsed or parsed < 0 or parsed > MAX_SAFE_COORD_INT or math.floor(parsed) ~= parsed then
+				return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': ' .. tostring(tok))
+			end
+			v = parsed
+		end
 	end
 	if max_gen and max_gen > 0 and v > max_gen then
 		return nil, redis.error_reply('ERR corrupt metadata field rg for ' .. tostring(msg_id) .. ': future generation ' .. format_coord_int(v) .. ' > active ' .. format_coord_int(max_gen))
@@ -449,7 +593,7 @@ end
 -- Failure-safe two-phase deletion barrier bracket for terminal deletions (Ack, CancelScheduled, PurgeDLQ).
 -- Strictly validates recon_del_dirty (including pre-increment < 2^53 - 1 check), recon_active_gen,
 -- AND per-message m['rg'] BEFORE arming recon_del_dirty or executing any destructive HDEL/XACK/XDEL/ZREM.
-local function barrier_del_begin(bytes_key, m, msg_id)
+local function barrier_del_begin(bytes_key, m, raw_json, msg_id)
 	if not m then
 		return 0, false, 0, nil
 	end
@@ -464,7 +608,7 @@ local function barrier_del_begin(bytes_key, m, msg_id)
 	if gerr then
 		return 0, false, 0, gerr
 	end
-	local metaRG, rgErr = parse_meta_rg_strict(m, msg_id, activeGen)
+	local metaRG, rgErr = parse_meta_rg_strict(m, raw_json, msg_id, activeGen)
 	if rgErr then
 		return 0, false, 0, rgErr
 	end
@@ -651,7 +795,7 @@ for _, id in ipairs(ids) do
 		if planStreamBytes + b > maxStreamBytes then
 			break
 		end
-		local metaRG, rgErr = parse_meta_rg_strict(m, id, activeGen)
+		local metaRG, rgErr = parse_meta_rg_strict(m, rawMeta, id, activeGen)
 		if rgErr then
 			return rgErr
 		end
@@ -720,8 +864,9 @@ end
 local b = 0
 local bucket = 'stream'
 local m = nil
+local rawMeta = nil
 if msgID ~= '' then
-	local rawMeta = redis.call('HGET', KEYS[3], msgID)
+	rawMeta = redis.call('HGET', KEYS[3], msgID)
 	if rawMeta then
 		m = cjson.decode(rawMeta)
 		b = tonumber(m['payload_bytes']) or 0
@@ -729,7 +874,7 @@ if msgID ~= '' then
 	end
 end
 
-local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, msgID)
+local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, rawMeta, msgID)
 if delErr then return delErr end
 if msgID ~= '' then
 	-- Delete payload BEFORE meta so interrupted deletion can never be mistaken for an active message.
@@ -765,7 +910,7 @@ if m['bucket'] ~= 'scheduled' then
 end
 
 local b = tonumber(m['payload_bytes']) or 0
-local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, msgID)
+local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, rawMeta, msgID)
 if delErr then return delErr end
 -- Delete payload FIRST (memory-freeing): any partial cancel lacks payload and reconciles as deletion, never resurrection.
 redis.call('HDEL', KEYS[2], msgID)
@@ -812,7 +957,7 @@ local curCount = redis.call('ZCARD', KEYS[2])
 local curSchedBytes = get_bytes(KEYS[4], 'scheduled')
 local activeGen, gerr = recon_active_gen(KEYS[4])
 if gerr then return gerr end
-local metaRG, rgErr = parse_meta_rg_strict(m, msgID, activeGen)
+local metaRG, rgErr = parse_meta_rg_strict(m, rawMeta, msgID, activeGen)
 if rgErr then return rgErr end
 if curCount >= maxDelayedCount or (curSchedBytes + b > maxDelayedBytes) then
 	-- Do NOT XACK/XDEL: mark parked_reason so recovery bypasses poison-pill MaxDeliveries.
@@ -877,7 +1022,7 @@ local curDLQCount = redis.call('XLEN', KEYS[2])
 local curDLQBytes = get_bytes(KEYS[4], 'dlq')
 local activeGen, gerr = recon_active_gen(KEYS[4])
 if gerr then return gerr end
-local metaRG, rgErr = parse_meta_rg_strict(m, msgID, activeGen)
+local metaRG, rgErr = parse_meta_rg_strict(m, rawMeta, msgID, activeGen)
 if rgErr then return rgErr end
 if curDLQCount >= dlqMaxEntries or (curDLQBytes + b > maxDLQBytes) then
 	-- Do NOT XACK/XDEL or trim older DLQ entries: park safely in PEL.
@@ -959,7 +1104,7 @@ if redis.call('XLEN', KEYS[2]) >= readyCap or (get_bytes(KEYS[4], 'stream') + b 
 end
 local activeGen, gerr = recon_active_gen(KEYS[4])
 if gerr then return gerr end
-local metaRG, rgErr = parse_meta_rg_strict(m, msgID, activeGen)
+local metaRG, rgErr = parse_meta_rg_strict(m, rawMeta, msgID, activeGen)
 if rgErr then return rgErr end
 
 local sid = redis.call('XADD', KEYS[2], '*', 'id', msgID)
@@ -996,8 +1141,9 @@ end
 local b = 0
 local bucket = 'dlq'
 local m = nil
+local rawMeta = nil
 if msgID ~= '' then
-	local rawMeta = redis.call('HGET', KEYS[3], msgID)
+	rawMeta = redis.call('HGET', KEYS[3], msgID)
 	if rawMeta then
 		m = cjson.decode(rawMeta)
 		b = tonumber(m['payload_bytes']) or 0
@@ -1005,7 +1151,7 @@ if msgID ~= '' then
 	end
 end
 
-local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, msgID)
+local activeGen, delArmed, metaRG, delErr = barrier_del_begin(KEYS[4], m, rawMeta, msgID)
 if delErr then return delErr end
 if msgID ~= '' then
 	-- Delete payload FIRST so an interrupted purge never leaves a resurrectable payload.
@@ -1547,7 +1693,7 @@ if mode == 'chunk' then
 			if not ok or type(m) ~= 'table' then
 				return redis.error_reply('ERR corrupt metadata json for ' .. id)
 			end
-			local rg, rgErr = parse_meta_rg_strict(m, id, gen)
+			local rg, rgErr = parse_meta_rg_strict(m, raw, id, gen)
 			if rgErr then
 				return rgErr
 			end
