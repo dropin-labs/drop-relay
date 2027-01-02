@@ -1,12 +1,14 @@
 package buffer
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strconv"
@@ -136,6 +138,80 @@ func (r *reconGenInt) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*r = reconGenInt(n)
+	return nil
+}
+
+// canonicalRedisMetaKeys lists the exact lowercase JSON key names of redisMessageMeta.
+// Both Go (redisMessageMeta.UnmarshalJSON) and Lua (validate_meta_keys_strict) reject any
+// case-variant top-level key matching a canonical field (e.g. "RG", "Rg", "rG", "Bucket", or
+// unicode-escaped forms such as "\u0052G") so Go's case-insensitive encoding/json matcher can
+// never interpret metadata differently from Lua.
+var canonicalRedisMetaKeys = []string{
+	"attempts",
+	"last_error",
+	"send_at_ms",
+	"payload_bytes",
+	"bucket",
+	"stream_id",
+	"dlq_id",
+	"parked_reason",
+	"parked_dlq_reason",
+	"parked_at_ms",
+	"created_at_ms",
+	"rg",
+}
+
+// UnmarshalJSON enforces exact canonical metadata field-name matching and strict per-occurrence
+// "rg" token validation across the entire metadata JSON object, matching Lua's
+// validate_meta_keys_strict + parse_meta_rg_strict identically.
+func (m *redisMessageMeta) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return fmt.Errorf("corrupt metadata json: expected JSON object")
+	}
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return fmt.Errorf("corrupt metadata json: expected string key")
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return err
+		}
+		for _, canonical := range canonicalRedisMetaKeys {
+			if key != canonical && strings.EqualFold(key, canonical) {
+				return fmt.Errorf("corrupt metadata field %s: non-canonical key case %q", canonical, key)
+			}
+		}
+		if key == "rg" {
+			var tmp reconGenInt
+			if err := tmp.UnmarshalJSON(rawVal); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("corrupt metadata json: unexpected trailing tokens")
+	}
+
+	type alias redisMessageMeta
+	var out alias
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	*m = redisMessageMeta(out)
 	return nil
 }
 
@@ -546,8 +622,54 @@ local function scan_top_level_rg_tokens(s)
 	return nil, false
 end
 
+-- Canonical exact lowercase top-level metadata keys matching Go's canonicalRedisMetaKeys.
+local CANONICAL_META_KEYS = {
+	attempts = true,
+	last_error = true,
+	send_at_ms = true,
+	payload_bytes = true,
+	bucket = true,
+	stream_id = true,
+	dlq_id = true,
+	parked_reason = true,
+	parked_dlq_reason = true,
+	parked_at_ms = true,
+	created_at_ms = true,
+	rg = true,
+}
+
+-- Normalizes ASCII uppercase plus the only two non-ASCII Unicode simple-case-fold codepoints
+-- that fold to ASCII letters (U+212A Kelvin 'K' -> 'k', U+017F long 'ſ' -> 's'), matching Go's
+-- strings.EqualFold across the entire Unicode codepoint space.
+local function fold_meta_key(k)
+	local s = string.gsub(k, '\226\132\170', 'k')
+	s = string.gsub(s, '\197\191', 's')
+	return string.lower(s)
+end
+
+-- Rejects non-object tables and any case-variant top-level key colliding with a canonical metadata
+-- field (e.g. "RG", "Rg", "rG", "Bucket", including unicode-escaped JSON keys decoded by cjson).
+local function validate_meta_keys_strict(m, msg_id)
+	if type(m) ~= 'table' then
+		return redis.error_reply('ERR corrupt metadata json for ' .. tostring(msg_id) .. ': expected object')
+	end
+	for k, _ in pairs(m) do
+		if type(k) ~= 'string' then
+			return redis.error_reply('ERR corrupt metadata json for ' .. tostring(msg_id) .. ': non-string key')
+		end
+		if not CANONICAL_META_KEYS[k] then
+			local kl = fold_meta_key(k)
+			if CANONICAL_META_KEYS[kl] then
+				return redis.error_reply('ERR corrupt metadata field ' .. kl .. ' for ' .. tostring(msg_id) .. ': non-canonical key case ' .. k)
+			end
+		end
+	end
+	return nil
+end
+
 -- Strictly parses per-message metadata generation tag m['rg'] under one canonical contract shared
--- identically between Go (reconGenInt.UnmarshalJSON) and Lua:
+-- identically between Go (redisMessageMeta.UnmarshalJSON + reconGenInt.UnmarshalJSON) and Lua:
+--   * rejects any case-variant top-level metadata key (e.g. "RG", "Rg", "rG", "\u0052G")
 --   * absent or JSON null                  -> untagged entry (returns 0, nil)
 --   * canonical decimal string "^\"%d+\"$" -> exact unsigned base-10 integer in [0, 2^53 - 1]
 --   * canonical legacy number "^%d+$"      -> exact unsigned base-10 integer token in [0, 2^53 - 1]
@@ -557,6 +679,10 @@ end
 -- When max_gen > 0 (an active sweep generation), also rejects rg > max_gen so a corrupt future
 -- generation tag can never silently skip a live message during a byte sweep or distort accumulators.
 local function parse_meta_rg_strict(m, raw_json, msg_id, max_gen)
+	local keyErr = validate_meta_keys_strict(m, msg_id)
+	if keyErr then
+		return nil, keyErr
+	end
 	local raw = m['rg']
 	if raw == nil then
 		return 0, nil
@@ -868,7 +994,11 @@ local rawMeta = nil
 if msgID ~= '' then
 	rawMeta = redis.call('HGET', KEYS[3], msgID)
 	if rawMeta then
-		m = cjson.decode(rawMeta)
+		local okMeta, decoded = pcall(cjson.decode, rawMeta)
+		if not okMeta or type(decoded) ~= 'table' then
+			return redis.error_reply('ERR corrupt metadata json for ' .. msgID)
+		end
+		m = decoded
 		b = tonumber(m['payload_bytes']) or 0
 		bucket = meta_bucket(m, 'stream')
 	end
@@ -904,7 +1034,12 @@ local rawMeta = redis.call('HGET', KEYS[3], msgID)
 if not rawMeta then
 	return 0
 end
-local m = cjson.decode(rawMeta)
+local okMeta, m = pcall(cjson.decode, rawMeta)
+if not okMeta or type(m) ~= 'table' then
+	return redis.error_reply('ERR corrupt metadata json for ' .. msgID)
+end
+local keyErr = validate_meta_keys_strict(m, msgID)
+if keyErr then return keyErr end
 if m['bucket'] ~= 'scheduled' then
 	return -1
 end
@@ -949,7 +1084,12 @@ local rawMeta = redis.call('HGET', KEYS[3], msgID)
 if not rawMeta then
 	return -1
 end
-local m = cjson.decode(rawMeta)
+local okMeta, m = pcall(cjson.decode, rawMeta)
+if not okMeta or type(m) ~= 'table' then
+	return redis.error_reply('ERR corrupt metadata json for ' .. msgID)
+end
+local keyErr = validate_meta_keys_strict(m, msgID)
+if keyErr then return keyErr end
 local b = tonumber(m['payload_bytes']) or 0
 local fromBucket = meta_bucket(m, 'stream')
 
@@ -1014,7 +1154,12 @@ local rawMeta = redis.call('HGET', KEYS[3], msgID)
 if not rawMeta then
 	return -1
 end
-local m = cjson.decode(rawMeta)
+local okMeta, m = pcall(cjson.decode, rawMeta)
+if not okMeta or type(m) ~= 'table' then
+	return redis.error_reply('ERR corrupt metadata json for ' .. msgID)
+end
+local keyErr = validate_meta_keys_strict(m, msgID)
+if keyErr then return keyErr end
 local b = tonumber(m['payload_bytes']) or 0
 local fromBucket = meta_bucket(m, 'stream')
 
@@ -1095,7 +1240,12 @@ local rawMeta = redis.call('HGET', KEYS[3], msgID)
 if not rawMeta then
 	return 0
 end
-local m = cjson.decode(rawMeta)
+local okMeta, m = pcall(cjson.decode, rawMeta)
+if not okMeta or type(m) ~= 'table' then
+	return redis.error_reply('ERR corrupt metadata json for ' .. msgID)
+end
+local keyErr = validate_meta_keys_strict(m, msgID)
+if keyErr then return keyErr end
 local b = tonumber(m['payload_bytes']) or 0
 local fromBucket = meta_bucket(m, 'dlq')
 
@@ -1145,7 +1295,11 @@ local rawMeta = nil
 if msgID ~= '' then
 	rawMeta = redis.call('HGET', KEYS[3], msgID)
 	if rawMeta then
-		m = cjson.decode(rawMeta)
+		local okMeta, decoded = pcall(cjson.decode, rawMeta)
+		if not okMeta or type(decoded) ~= 'table' then
+			return redis.error_reply('ERR corrupt metadata json for ' .. msgID)
+		end
+		m = decoded
 		b = tonumber(m['payload_bytes']) or 0
 		bucket = meta_bucket(m, 'dlq')
 	end
@@ -1282,7 +1436,12 @@ if not rawMeta then
 	return 'ok'
 end
 
-local m = cjson.decode(rawMeta)
+local okMeta, m = pcall(cjson.decode, rawMeta)
+if not okMeta or type(m) ~= 'table' then
+	return redis.error_reply('ERR corrupt metadata json for ' .. msgID)
+end
+local keyErr = validate_meta_keys_strict(m, msgID)
+if keyErr then return keyErr end
 local b = tonumber(m['payload_bytes']) or 0
 local oldBucket = type(m['bucket']) == 'string' and m['bucket'] or ''
 local metaSid = type(m['stream_id']) == 'string' and m['stream_id'] or ''

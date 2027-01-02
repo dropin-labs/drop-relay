@@ -5413,6 +5413,21 @@ func TestParseNonNegCoordinationField_StrictValidation(t *testing.T) {
 		`{"rg":true}`,
 		`{"\u0072g":2.0}`,
 		`{"rg":2.0,"rg":2}`,
+		`{"RG":"2"}`,
+		`{"RG":2.0}`,
+		`{"RG":null}`,
+		`{"Rg":2}`,
+		`{"rG":"2"}`,
+		`{"\u0052\u0047":"2"}`,
+		`{"\u0052g":2}`,
+		`{"r\u0047":2.0}`,
+		`{"rg":2,"RG":2.0}`,
+		`{"RG":2.0,"rg":2}`,
+		`{"rg":2,"RG":2}`,
+		`{"rg":2,"\u0052G":2.0}`,
+		`{"Bucket":"stream"}`,
+		`{"buc\u212aet":"stream"}`,
+		`[]`,
 	} {
 		var m redisMessageMeta
 		if err := json.Unmarshal([]byte(badJSON), &m); err == nil {
@@ -6137,7 +6152,7 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			rawLegacy, _ := b.client.HGet(ctx, b.keys.meta, mLegacy.ID).Result()
 			var legacyMap map[string]json.RawMessage
 			_ = json.Unmarshal([]byte(rawLegacy), &legacyMap)
-			craftedErrJSON, _ := json.Marshal(`550 fake "rg": 2.0 and "rg": 2e0 inside last_error`)
+			craftedErrJSON, _ := json.Marshal(`550 fake "rg": 2.0, "RG": 2.0, and "rg": 2e0 inside last_error`)
 			legacyMap["last_error"] = craftedErrJSON
 			rawLegacyUpdated, _ := json.Marshal(legacyMap)
 			_ = b.client.HSet(ctx, b.keys.meta, mLegacy.ID, string(rawLegacyUpdated)).Err()
@@ -6241,6 +6256,45 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			{"duplicate_key_noncanonical_then_canonical", "", func(curRaw string) string {
 				return strings.TrimSuffix(curRaw, "}") + `,"rg":2.0,"rg":2}`
 			}, true},
+			{"case_variant_RG_str_2", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"RG":"2"}`
+			}, true},
+			{"case_variant_RG_num_2_point_0", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"RG":2.0}`
+			}, true},
+			{"case_variant_RG_null", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"RG":null}`
+			}, true},
+			{"case_variant_Rg_num_2", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"Rg":2}`
+			}, true},
+			{"case_variant_rG_str_2", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"rG":"2"}`
+			}, true},
+			{"case_variant_escaped_RG", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"\u0052\u0047":"2"}`
+			}, true},
+			{"case_variant_escaped_Rg", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"\u0052g":2}`
+			}, true},
+			{"case_variant_escaped_rG", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"r\u0047":2.0}`
+			}, true},
+			{"case_variant_duplicate_rg_2_and_RG_2_point_0", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"rg":2,"RG":2.0}`
+			}, true},
+			{"case_variant_duplicate_RG_2_point_0_and_rg_2", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"RG":2.0,"rg":2}`
+			}, true},
+			{"case_variant_duplicate_rg_2_and_escaped_RG", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"rg":2,"\u0052G":2.0}`
+			}, true},
+			{"case_variant_Bucket_field", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"Bucket":"stream"}`
+			}, true},
+			{"case_variant_unicode_kelvin_bucket", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"buc\u212aet":"stream"}`
+			}, true},
 			{"str_2pow53", `"9007199254740992"`, nil, true},
 			{"num_2pow53", `9007199254740992`, nil, true},
 			{"str_2pow53_plus_1", `"9007199254740993"`, nil, true},
@@ -6305,7 +6359,7 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 				}
 
 				// 1. Direct Reconcile() MUST fail closed (never silently skipping mBad or committing bHealthy only!).
-				if _, err := b.Reconcile(ctx); err == nil || !strings.Contains(err.Error(), "corrupt metadata field rg") {
+				if _, err := b.Reconcile(ctx); err == nil || !strings.Contains(err.Error(), "corrupt metadata field ") {
 					t.Fatalf("Reconcile() must fail closed on case=%s (%s), got err=%v", tc.name, badMetaSnapshot, err)
 				}
 				if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 77777 {
@@ -6320,7 +6374,7 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 				}
 
 				// 2. Direct reconcileBytes() MUST also fail closed and leave healthy peer untagged in the aborted chunk.
-				if _, err := b.reconcileBytes(ctx, true); err == nil || !strings.Contains(err.Error(), "corrupt metadata field rg") {
+				if _, err := b.reconcileBytes(ctx, true); err == nil || !strings.Contains(err.Error(), "corrupt metadata field ") {
 					t.Fatalf("reconcileBytes() must fail closed on case=%s, got err=%v", tc.name, err)
 				}
 				if gotB := getRedisBucketBytes(t, b, "stream"); gotB != 77777 {
@@ -6334,8 +6388,8 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 				}); err == nil {
 					_ = badInst.Close()
 					t.Fatalf("expected startup NewRedisBufferWithOptions to fail closed on case=%s", tc.name)
-				} else if !strings.Contains(err.Error(), "corrupt metadata field rg") {
-					t.Fatalf("expected corrupt metadata field rg on startup, got %v", err)
+				} else if !strings.Contains(err.Error(), "corrupt metadata field ") {
+					t.Fatalf("expected corrupt metadata field error on startup, got %v", err)
 				}
 
 				// 4. Operator strips corrupt rg -> Reconcile() succeeds and commits EXACT bHealthy + bBad!
@@ -6359,22 +6413,35 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			})
 		}
 
-		// 7C. Invalid/non-canonical/out-of-range/future meta.rg across barrier_del_begin/commit and barrier_move_gen
-		//     (Ack, CancelScheduled, PurgeDLQ, Nack-retry, Nack-DLQ, ReplayDLQ, and batched promoteDue)
-		//     MUST fail closed BEFORE mutating payloads, queues, metadata, or recon_del_dirty!
+		// 7C. Invalid/non-canonical/case-variant/out-of-range/future meta.rg across barrier_del_begin/commit
+		//     and barrier_move_gen (Ack, CancelScheduled, PurgeDLQ, Nack-retry, Nack-DLQ, ReplayDLQ, and
+		//     batched promoteDue) MUST fail closed BEFORE mutating payloads, queues, metadata, or recon_del_dirty!
 		barrierRGCases := []struct {
-			name  string
-			rawRG string
+			name         string
+			rawRG        string
+			customInject func(curRaw string) string
 		}{
-			{"num_2_point_0", `2.0`},
-			{"num_2e0", `2e0`},
-			{"num_2E_plus_0", `2E+0`},
-			{"num_exp_near_safe_max", `9.007199254740991e15`},
-			{"str_2pow53", `"9007199254740992"`},
-			{"num_2pow53_plus_1", `9007199254740993`},
-			{"str_invalid", `"invalid"`},
-			{"num_negative_1", `-1`},
-			{"future_gen_gt_active", `"9007199254740991"`},
+			{"num_2_point_0", `2.0`, nil},
+			{"num_2e0", `2e0`, nil},
+			{"num_2E_plus_0", `2E+0`, nil},
+			{"num_exp_near_safe_max", `9.007199254740991e15`, nil},
+			{"case_variant_RG_str_2", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"RG":"2"}`
+			}},
+			{"case_variant_RG_2_point_0", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"RG":2.0}`
+			}},
+			{"case_variant_escaped_rG", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"r\u0047":2}`
+			}},
+			{"case_variant_dup_rg_2_RG_2_point_0", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"rg":2,"RG":2.0}`
+			}},
+			{"str_2pow53", `"9007199254740992"`, nil},
+			{"num_2pow53_plus_1", `9007199254740993`, nil},
+			{"str_invalid", `"invalid"`, nil},
+			{"num_negative_1", `-1`, nil},
+			{"future_gen_gt_active", `"9007199254740991"`, nil},
 		}
 
 		for _, tc := range barrierRGCases {
@@ -6436,9 +6503,23 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 				if err != nil || len(startRes) < 2 || startRes[0] != 1 {
 					t.Fatalf("start sweep: res=%v err=%v", startRes, err)
 				}
-				setMetaRawRG(t, b, mInFlight.ID, tc.rawRG, true)
-				setMetaRawRG(t, b, mSchedBad.ID, tc.rawRG, true)
-				setMetaRawRG(t, b, mDLQ.ID, tc.rawRG, true)
+				injectBarrierMeta := func(id string) {
+					t.Helper()
+					if tc.customInject != nil {
+						curRaw, err := b.client.HGet(ctx, b.keys.meta, id).Result()
+						if err != nil {
+							t.Fatalf("HGet %s: %v", id, err)
+						}
+						if err := b.client.HSet(ctx, b.keys.meta, id, tc.customInject(curRaw)).Err(); err != nil {
+							t.Fatalf("HSet %s: %v", id, err)
+						}
+					} else {
+						setMetaRawRG(t, b, id, tc.rawRG, true)
+					}
+				}
+				injectBarrierMeta(mInFlight.ID)
+				injectBarrierMeta(mSchedBad.ID)
+				injectBarrierMeta(mDLQ.ID)
 
 				assertCorruptRG := func(op string, err error) {
 					t.Helper()
