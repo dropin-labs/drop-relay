@@ -5427,6 +5427,8 @@ func TestParseNonNegCoordinationField_StrictValidation(t *testing.T) {
 		`{"rg":2,"\u0052G":2.0}`,
 		`{"Bucket":"stream"}`,
 		`{"buc\u212aet":"stream"}`,
+		`{"ſtream_id":"123-0"}`,
+		`{"\u017Ftream_id":"123-0"}`,
 		`[]`,
 	} {
 		var m redisMessageMeta
@@ -6295,6 +6297,12 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			{"case_variant_unicode_kelvin_bucket", "", func(curRaw string) string {
 				return strings.TrimSuffix(curRaw, "}") + `,"buc\u212aet":"stream"}`
 			}, true},
+			{"case_variant_unicode_long_s_stream_id", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"ſtream_id":"123-0"}`
+			}, true},
+			{"case_variant_unicode_escaped_long_s_stream_id", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"\u017Ftream_id":"123-0"}`
+			}, true},
 			{"str_2pow53", `"9007199254740992"`, nil, true},
 			{"num_2pow53", `9007199254740992`, nil, true},
 			{"str_2pow53_plus_1", `"9007199254740993"`, nil, true},
@@ -6437,6 +6445,12 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 			{"case_variant_dup_rg_2_RG_2_point_0", "", func(curRaw string) string {
 				return strings.TrimSuffix(curRaw, "}") + `,"rg":2,"RG":2.0}`
 			}},
+			{"case_variant_unicode_long_s_stream_id", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"ſtream_id":"123-0"}`
+			}},
+			{"case_variant_unicode_escaped_long_s_stream_id", "", func(curRaw string) string {
+				return strings.TrimSuffix(curRaw, "}") + `,"\u017Ftream_id":"123-0"}`
+			}},
 			{"str_2pow53", `"9007199254740992"`, nil},
 			{"num_2pow53_plus_1", `9007199254740993`, nil},
 			{"str_invalid", `"invalid"`, nil},
@@ -6523,8 +6537,8 @@ func TestRedisBuffer_MalformedCoordinationFieldsFailClosed_RT05k(t *testing.T) {
 
 				assertCorruptRG := func(op string, err error) {
 					t.Helper()
-					if err == nil || !strings.Contains(err.Error(), "corrupt metadata field rg") {
-						t.Fatalf("%s must fail closed with corrupt metadata field rg on rg=%s, got err=%v", op, tc.rawRG, err)
+					if err == nil || !strings.Contains(err.Error(), "corrupt metadata field ") {
+						t.Fatalf("%s must fail closed with corrupt metadata field error on case=%s, got err=%v", op, tc.name, err)
 					}
 				}
 
