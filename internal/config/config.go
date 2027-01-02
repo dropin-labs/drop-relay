@@ -64,9 +64,19 @@ type Config struct {
 	SpoolDir            string        `yaml:"spool_dir"`
 
 	// Redis Config (if BufferType == "redis")
-	RedisURL    string `yaml:"redis_url"`
-	RedisStream string `yaml:"redis_stream"`
-	RedisGroup  string `yaml:"redis_group"`
+	RedisURL                    string        `yaml:"redis_url"`
+	RedisStream                 string        `yaml:"redis_stream"`
+	RedisGroup                  string        `yaml:"redis_group"`
+	RedisClusterMode            bool          `yaml:"redis_cluster_mode"`
+	RedisExternalConfigVerified bool          `yaml:"redis_external_config_verified"`
+	RedisMaxBufferBytes         int64         `yaml:"redis_max_buffer_bytes"`
+	RedisMaxScheduledBytes      int64         `yaml:"redis_max_scheduled_bytes"`
+	RedisMaxDLQBytes            int64         `yaml:"redis_max_dlq_bytes"`
+	RedisDLQMaxEntries          int           `yaml:"redis_dlq_max_entries"`
+	RedisClaimMinIdle           time.Duration `yaml:"redis_claim_min_idle"`
+	RedisPromoteInterval        time.Duration `yaml:"redis_promote_interval"`
+	RedisPromoteBatchSize       int           `yaml:"redis_promote_batch_size"`
+	RedisMaxDeliveries          int           `yaml:"redis_max_deliveries"`
 
 	// Logging & Metrics
 	LogLevel string `yaml:"log_level"`
@@ -121,10 +131,20 @@ func LoadWithLoadOptions(configPath string, opts LoadOptions) (*Config, error) {
 		MaxDeliveryAttempts:   5,
 		MaxScheduleHorizon:    30 * 24 * time.Hour,
 		SpoolDir:              "/var/spool/drop-relay",
-		RedisURL:              "redis://127.0.0.1:6379",
-		RedisStream:           "drop_relay_spool",
-		RedisGroup:            "relay_workers",
-		LogLevel:              "info",
+		RedisURL:                    "redis://127.0.0.1:6379",
+		RedisStream:                 "drop_relay_spool",
+		RedisGroup:                  "relay_workers",
+		RedisClusterMode:            false,
+		RedisExternalConfigVerified: false,
+		RedisMaxBufferBytes:         134217728, // 128 MiB (bucket "stream")
+		RedisMaxScheduledBytes:      134217728, // 128 MiB (bucket "scheduled"; +25 MiB retry reserve)
+		RedisMaxDLQBytes:            67108864,  // 64 MiB  (bucket "dlq"; 345 MiB total <= 75% of 512 MiB)
+		RedisDLQMaxEntries:          10000,
+		RedisClaimMinIdle:           90 * time.Second,
+		RedisPromoteInterval:        500 * time.Millisecond,
+		RedisPromoteBatchSize:       16,
+		RedisMaxDeliveries:          0, // auto: max(MaxDeliveryAttempts*2, 10)
+		LogLevel:                    "info",
 	}
 
 	// 1. Load YAML file if explicitly specified or auto-discovered
@@ -273,6 +293,56 @@ func LoadWithLoadOptions(configPath string, opts LoadOptions) (*Config, error) {
 	if v := strings.TrimSpace(os.Getenv("REDIS_GROUP")); v != "" {
 		cfg.RedisGroup = v
 	}
+	if v, ok, err := parseEnvBool("REDIS_CLUSTER_MODE"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisClusterMode = v
+	}
+	if v, ok, err := parseEnvBool("REDIS_EXTERNAL_CONFIG_VERIFIED"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisExternalConfigVerified = v
+	}
+	if v, ok, err := parseEnvInt64("REDIS_MAX_BUFFER_BYTES", 1); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisMaxBufferBytes = v
+	}
+	if v, ok, err := parseEnvInt64("REDIS_MAX_SCHEDULED_BYTES", 1); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisMaxScheduledBytes = v
+	}
+	if v, ok, err := parseEnvInt64("REDIS_MAX_DLQ_BYTES", 1); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisMaxDLQBytes = v
+	}
+	if v, ok, err := parseEnvInt("REDIS_DLQ_MAX_ENTRIES", 1, 0); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisDLQMaxEntries = v
+	}
+	if v, ok, err := parseEnvDuration("REDIS_CLAIM_MIN_IDLE"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisClaimMinIdle = v
+	}
+	if v, ok, err := parseEnvDuration("REDIS_PROMOTE_INTERVAL"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisPromoteInterval = v
+	}
+	if v, ok, err := parseEnvInt("REDIS_PROMOTE_BATCH_SIZE", 1, 0); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisPromoteBatchSize = v
+	}
+	if v, ok, err := parseEnvInt("REDIS_MAX_DELIVERIES", 0, 0); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.RedisMaxDeliveries = v
+	}
 
 	if v := strings.TrimSpace(os.Getenv("LOG_LEVEL")); v != "" {
 		cfg.LogLevel = strings.ToLower(v)
@@ -384,6 +454,58 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("invalid LOG_LEVEL / log_level %q: must be one of debug, info, warn, error", c.LogLevel)
 	}
+
+	if err := validateRedisStreamNamespace(c.RedisStream); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.RedisGroup) == "" {
+		return fmt.Errorf("invalid config: redis_group must not be empty")
+	}
+	if isUnsupportedRedisSentinelURL(c.RedisURL) {
+		return fmt.Errorf("invalid REDIS_URL / redis_url: Redis Sentinel is not supported in v0.3.0; use Standalone or Redis Cluster")
+	}
+	if c.RedisMaxBufferBytes <= 0 {
+		return fmt.Errorf("invalid REDIS_MAX_BUFFER_BYTES / redis_max_buffer_bytes %d: must be > 0", c.RedisMaxBufferBytes)
+	}
+	if c.RedisMaxScheduledBytes <= 0 {
+		return fmt.Errorf("invalid REDIS_MAX_SCHEDULED_BYTES / redis_max_scheduled_bytes %d: must be > 0", c.RedisMaxScheduledBytes)
+	}
+	if c.RedisMaxDLQBytes <= 0 {
+		return fmt.Errorf("invalid REDIS_MAX_DLQ_BYTES / redis_max_dlq_bytes %d: must be > 0", c.RedisMaxDLQBytes)
+	}
+	if c.RedisDLQMaxEntries <= 0 {
+		return fmt.Errorf("invalid REDIS_DLQ_MAX_ENTRIES / redis_dlq_max_entries %d: must be > 0", c.RedisDLQMaxEntries)
+	}
+	if c.RedisClaimMinIdle <= 0 {
+		return fmt.Errorf("invalid REDIS_CLAIM_MIN_IDLE / redis_claim_min_idle %s: must be > 0", c.RedisClaimMinIdle)
+	}
+	if c.RedisPromoteInterval <= 0 {
+		return fmt.Errorf("invalid REDIS_PROMOTE_INTERVAL / redis_promote_interval %s: must be > 0", c.RedisPromoteInterval)
+	}
+	if c.RedisPromoteBatchSize <= 0 {
+		return fmt.Errorf("invalid REDIS_PROMOTE_BATCH_SIZE / redis_promote_batch_size %d: must be > 0", c.RedisPromoteBatchSize)
+	}
+	if c.RedisMaxDeliveries < 0 {
+		return fmt.Errorf("invalid REDIS_MAX_DELIVERIES / redis_max_deliveries %d: must be >= 0", c.RedisMaxDeliveries)
+	}
+	if c.BufferType == "redis" {
+		if c.RedisMaxBufferBytes < c.MaxMessageSize {
+			return fmt.Errorf("invalid REDIS_MAX_BUFFER_BYTES (%d): must be >= MAX_MESSAGE_SIZE (%d)", c.RedisMaxBufferBytes, c.MaxMessageSize)
+		}
+		if c.RedisMaxScheduledBytes < c.MaxMessageSize {
+			return fmt.Errorf("invalid REDIS_MAX_SCHEDULED_BYTES (%d): must be >= MAX_MESSAGE_SIZE (%d)", c.RedisMaxScheduledBytes, c.MaxMessageSize)
+		}
+		if c.RedisMaxDLQBytes < c.MaxMessageSize {
+			return fmt.Errorf("invalid REDIS_MAX_DLQ_BYTES (%d): must be >= MAX_MESSAGE_SIZE (%d)", c.RedisMaxDLQBytes, c.MaxMessageSize)
+		}
+		minLease := 2 * c.SMTPTimeout
+		if minLease < 60*time.Second {
+			minLease = 60 * time.Second
+		}
+		if c.RedisClaimMinIdle < minLease {
+			return fmt.Errorf("invalid REDIS_CLAIM_MIN_IDLE (%s): must be >= max(2*SMTP_TIMEOUT, 60s) (%s)", c.RedisClaimMinIdle, minLease)
+		}
+	}
 	return nil
 }
 
@@ -436,6 +558,16 @@ func (c *Config) FormatShellExports() string {
 	writeExport("REDIS_URL", c.RedisURL)
 	writeExport("REDIS_STREAM", c.RedisStream)
 	writeExport("REDIS_GROUP", c.RedisGroup)
+	writeExport("REDIS_CLUSTER_MODE", strconv.FormatBool(c.RedisClusterMode))
+	writeExport("REDIS_EXTERNAL_CONFIG_VERIFIED", strconv.FormatBool(c.RedisExternalConfigVerified))
+	writeExport("REDIS_MAX_BUFFER_BYTES", strconv.FormatInt(c.RedisMaxBufferBytes, 10))
+	writeExport("REDIS_MAX_SCHEDULED_BYTES", strconv.FormatInt(c.RedisMaxScheduledBytes, 10))
+	writeExport("REDIS_MAX_DLQ_BYTES", strconv.FormatInt(c.RedisMaxDLQBytes, 10))
+	writeExport("REDIS_DLQ_MAX_ENTRIES", strconv.Itoa(c.RedisDLQMaxEntries))
+	writeExport("REDIS_CLAIM_MIN_IDLE", c.RedisClaimMinIdle.String())
+	writeExport("REDIS_PROMOTE_INTERVAL", c.RedisPromoteInterval.String())
+	writeExport("REDIS_PROMOTE_BATCH_SIZE", strconv.Itoa(c.RedisPromoteBatchSize))
+	writeExport("REDIS_MAX_DELIVERIES", strconv.Itoa(c.RedisMaxDeliveries))
 	writeExport("LOG_LEVEL", c.LogLevel)
 
 	return b.String()
@@ -529,4 +661,43 @@ func generateRandomHex(bytesCount int) string {
 	b := make([]byte, bytesCount)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func validateRedisStreamNamespace(ns string) error {
+	trimmed := strings.TrimSpace(ns)
+	if trimmed == "" {
+		return fmt.Errorf("invalid REDIS_STREAM / redis_stream: must not be empty")
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return fmt.Errorf("invalid REDIS_STREAM / redis_stream %q: must not contain whitespace or control characters", ns)
+	}
+	openIdx := strings.IndexByte(trimmed, '{')
+	closeIdx := strings.IndexByte(trimmed, '}')
+	if openIdx == -1 && closeIdx == -1 {
+		return nil
+	}
+	if openIdx == -1 || closeIdx == -1 || closeIdx <= openIdx+1 {
+		return fmt.Errorf("invalid REDIS_STREAM / redis_stream %q: hash tag braces must contain a non-empty tag like {drop_relay_spool}", ns)
+	}
+	if strings.IndexByte(trimmed[openIdx+1:], '{') != -1 || strings.IndexByte(trimmed[closeIdx+1:], '}') != -1 {
+		return fmt.Errorf("invalid REDIS_STREAM / redis_stream %q: must contain at most one hash tag pair", ns)
+	}
+	return nil
+}
+
+func isUnsupportedRedisSentinelURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	for _, part := range strings.Split(lower, ",") {
+		p := strings.TrimSpace(part)
+		if strings.HasPrefix(p, "redis-sentinel://") || strings.HasPrefix(p, "rediss-sentinel://") {
+			return true
+		}
+		if strings.Contains(p, "master_name=") || strings.Contains(p, "sentinel=") {
+			return true
+		}
+	}
+	return false
 }

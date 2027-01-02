@@ -10,7 +10,22 @@ import (
 func NewBuffer(cfg *config.Config) (Buffer, error) {
 	switch cfg.BufferType {
 	case "redis":
-		return NewRedisBuffer(cfg.RedisURL, cfg.RedisStream, cfg.RedisGroup)
+		return NewRedisBufferWithOptions(cfg.RedisURL, cfg.RedisStream, cfg.RedisGroup, RedisBufferOptions{
+			ReadyCapacity:          cfg.BufferCapacity,
+			ScheduledCapacity:      cfg.ScheduledCapacity,
+			MaxAttempts:            cfg.MaxDeliveryAttempts,
+			MaxMessageSize:         cfg.MaxMessageSize,
+			MaxBufferBytes:         cfg.RedisMaxBufferBytes,
+			MaxScheduledBytes:      cfg.RedisMaxScheduledBytes,
+			MaxDLQBytes:            cfg.RedisMaxDLQBytes,
+			DLQMaxEntries:          cfg.RedisDLQMaxEntries,
+			ClaimMinIdle:           cfg.RedisClaimMinIdle,
+			PromoteInterval:        cfg.RedisPromoteInterval,
+			PromoteBatchSize:       cfg.RedisPromoteBatchSize,
+			MaxDeliveries:          cfg.RedisMaxDeliveries,
+			ClusterMode:            cfg.RedisClusterMode,
+			ExternalConfigVerified: cfg.RedisExternalConfigVerified,
+		})
 	case "disk", "":
 		return NewDiskBufferWithOptions(cfg.SpoolDir, DiskBufferOptions{
 			ReadyCapacity:     cfg.BufferCapacity,

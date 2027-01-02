@@ -17,6 +17,12 @@ var (
 	ErrTimeout = errors.New("dequeue operation timed out")
 	// ErrPermanent indicates a non-retryable delivery failure (e.g. SMTP 5xx).
 	ErrPermanent = errors.New("permanent delivery failure")
+	// ErrDuplicateID indicates a message with the same ID already exists in the buffer.
+	ErrDuplicateID = errors.New("duplicate message id in buffer")
+	// ErrLeaseLost indicates the caller no longer owns the in-flight message lease.
+	ErrLeaseLost = errors.New("message lease lost or already completed")
+	// ErrDLQFull indicates the dead-letter queue reached its entry or byte capacity.
+	ErrDLQFull = errors.New("dead-letter queue capacity exceeded")
 )
 
 type permanentError struct {
@@ -68,6 +74,23 @@ type Message struct {
 	LastError  string            `json:"last_error,omitempty"`
 	SendAt     time.Time         `json:"send_at,omitempty"`
 	EnqueuedAt time.Time         `json:"enqueued_at"`
+
+	// AckToken holds an opaque transport-level receipt identifier populated by
+	// streaming backends (e.g., Redis stream entry ID or future Kafka offset token).
+	// It is never serialized to JSON.
+	AckToken string `json:"-"`
+}
+
+// ReceiptID returns the opaque transport acknowledgement token when present,
+// falling back to the application message ID for disk and memory buffers.
+func (m *Message) ReceiptID() string {
+	if m == nil {
+		return ""
+	}
+	if m.AckToken != "" {
+		return m.AckToken
+	}
+	return m.ID
 }
 
 // QueueStats reports a point-in-time snapshot of active (non-acked, non-dead-lettered) spool backlog.
